@@ -119,7 +119,8 @@ Every setting goes through environment variables.
 | `HOSTNAME` | `127.0.0.1` | listening interface |
 | `OPENCLAW_HOME` | `~/.openclaw` | root of the supervised install |
 | `MONITOR_REDACT` | — | `1` masks all business content (see below) |
-| `MONITOR_PLAN_USAGE` | — | `0` disables the Anthropic plan-usage card (no network call) and its *By model* tab (no transcript scan) |
+| `MONITOR_PLAN_USAGE` | — | `0` disables the plan-usage card (no network call) and its *By model* tab (no transcript scan) |
+| `CODEX_HOME` | `~/.codex` | Codex CLI directory: read-only ChatGPT session for 5h and weekly limits (OpenClaw fallback if missing or expired). Refreshes every 5 min, disabled by `MONITOR_PLAN_USAGE=0` |
 | `MONITOR_PLAN_TTL_MS` | `600000` | polling interval of the usage endpoint; the API grants about one call every 5 min, going lower gets the account rate-limited |
 | `MONITOR_CI_STATE_DIR` | `~/ci-runner/etat` | state files written by the local CI runner hooks (`<runner>.json`, `historique.jsonl`), see *Local CI jobs* |
 | `MONITOR_CI_UNIT_RE` | `^gh-runner-[\w.-]+\.service$` | systemd `--user` units treated as self-hosted GitHub Actions runners |

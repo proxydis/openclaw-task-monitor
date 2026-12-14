@@ -51,7 +51,12 @@
 .gv-empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--txt-faint); font-family: var(--mono); font-size: 12px; z-index: 2; }
 
 /* ---- bandeau d'indicateurs et outils ---- */
-.gv-hud { position: absolute; z-index: 3; left: 12px; top: 10px; display: flex; gap: 6px; flex-wrap: wrap; pointer-events: none; }
+.gv-indicators {
+  position: absolute; z-index: 3; left: 12px; top: 10px; right: 52px;
+  display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px; pointer-events: none;
+}
+.gv-wrap.full .gv-indicators { right: 12px; }
+.gv-hud { display: flex; gap: 6px; flex-wrap: wrap; pointer-events: none; }
 .gv-chip {
   font-family: var(--mono); font-size: 11px; color: var(--txt-dim);
   padding: 4px 9px; border-radius: 999px;
@@ -67,9 +72,11 @@
 
 /* ---- indicateurs système compacts : sur la ligne des pastilles, en haut à droite du plein écran ---- */
 .gv-sysbar {
-  position: absolute; z-index: 3; right: 12px; top: 10px;
+  margin-left: auto; min-width: 0;
   display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; pointer-events: none;
 }
+/* Garder les deux quotas ensemble tant que la largeur le permet. */
+.gv-chatgpt { display: flex; flex-wrap: wrap; gap: inherit; min-width: 0; }
 .gv-sys {
   display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
   font-family: var(--mono); font-size: 10.5px; color: var(--txt-dim);
@@ -86,12 +93,13 @@
 /* le bandeau occupe la ligne du haut : les boutons d'outils descendent d'un cran pour lui laisser la place */
 .gv-wrap.full .gv-tools { top: 46px; }
 /* scène étroite : les mini-jauges sautent pour que tout tienne encore sur la ligne des pastilles */
-@container (max-width: 1180px) {
+@container (max-width: 1640px) {
   .gv-sys .meter { display: none; }
 }
 /* très étroite : le bandeau passe sous la ligne des pastilles, à gauche des boutons */
-@container (max-width: 1040px) {
-  .gv-sysbar { top: 46px; right: 52px; max-width: calc(100% - 64px); }
+@container (max-width: 1500px) {
+  .gv-wrap.full .gv-indicators { right: 52px; }
+  .gv-sysbar { justify-content: flex-start; margin-left: 0; }
 }
 
 .gv-tools { position: absolute; z-index: 3; right: 12px; top: 10px; display: grid; gap: 4px; }

@@ -495,22 +495,24 @@ export function GraphView({
   return (
     <div ref={wrap} className={`gv-wrap${full ? ' full' : ''}`}>
       <div className="gv-stage">
-      <div className="gv-hud">
-        <span className="gv-chip a">
-          <b>{counts.agents}</b> {t('graph.hud.agents')}
-        </span>
-        <span className="gv-chip s">
-          <b>{counts.subagents}</b> {t('graph.hud.subagents')}
-        </span>
-        <span className="gv-chip j">
-          <b>{counts.jobs}</b> {t('graph.hud.jobs')}
-        </span>
-        <span className="gv-chip p" title={t('graph.hud.procsTip')}>
-          <b>{data?.procCount ?? 0}</b> {t('graph.hud.procs')}
-        </span>
-        {err ? <span className="gv-chip e">{t('graph.err')}</span> : null}
+      <div className="gv-indicators">
+        <div className="gv-hud">
+          <span className="gv-chip a">
+            <b>{counts.agents}</b> {t('graph.hud.agents')}
+          </span>
+          <span className="gv-chip s">
+            <b>{counts.subagents}</b> {t('graph.hud.subagents')}
+          </span>
+          <span className="gv-chip j">
+            <b>{counts.jobs}</b> {t('graph.hud.jobs')}
+          </span>
+          <span className="gv-chip p" title={t('graph.hud.procsTip')}>
+            <b>{data?.procCount ?? 0}</b> {t('graph.hud.procs')}
+          </span>
+          {err ? <span className="gv-chip e">{t('graph.err')}</span> : null}
+        </div>
+        {full && snap ? <SysStrip snap={snap} /> : null}
       </div>
-      {full && snap ? <SysStrip snap={snap} /> : null}
       <div className="gv-tools">
         <button type="button" onClick={() => zoomBy(1.25)} aria-label={t('graph.zoomIn')} title={t('graph.zoomIn')}>
           +
@@ -645,13 +647,14 @@ function Gauge({ k, v, pct, tip, alert }: { k: string; v: string; pct?: number; 
   );
 }
 
-/** CPU, RAM, SWAP, gateway et limite hebdomadaire Claude, en compact : tout vient du snapshot déjà reçu */
+/** CPU, RAM, SWAP, gateway et quotas, en compact : tout vient du snapshot déjà reçu */
 function SysStrip({ snap }: { snap: Snapshot }) {
   const { t, lang } = useI18n();
   const h = snap.host;
   const memPct = h.memTotalMb ? (h.memUsedMb / h.memTotalMb) * 100 : 0;
   const swapPct = h.swapTotalMb ? (h.swapUsedMb / h.swapTotalMb) * 100 : 0;
   const weekly = snap.plan?.limits.find((l) => l.kind === 'weekly_all') ?? snap.plan?.limits.find((l) => l.group === 'weekly');
+  const chatgpt = snap.chatgpt;
   const gw = snap.gateway;
   return (
     <div className="gv-sysbar">
@@ -683,6 +686,23 @@ function SysStrip({ snap }: { snap: Snapshot }) {
           tip={resetIn(lang, weekly.resetsAt) ?? undefined}
           alert={weekly.percent >= 90}
         />
+      ) : null}
+      {chatgpt ? (
+        <div className="gv-chatgpt">
+          {(['weekly', 'session'] as const).map((group) => {
+            const limit = chatgpt.limits.find((l) => l.group === group);
+            return (
+              <Gauge
+                key={group}
+                k={t(group === 'weekly' ? 'graph.sys.chatgpt' : 'graph.sys.chatgptSession')}
+                v={limit ? `${limit.percent} %${chatgpt.error ? ' *' : ''}` : '—'}
+                pct={limit?.percent}
+                tip={chatgpt.error ? t('plan.chatgptUnavailable') : resetIn(lang, limit?.resetsAt ?? null) ?? undefined}
+                alert={!!limit && limit.percent >= 90}
+              />
+            );
+          })}
+        </div>
       ) : null}
     </div>
   );

@@ -122,6 +122,7 @@ Tout se règle par variables d'environnement.
 | `OPENCLAW_HOME` | `~/.openclaw` | racine de l'installation supervisée |
 | `MONITOR_REDACT` | — | `1` masque tout contenu métier (voir ci-dessous) |
 | `MONITOR_PLAN_USAGE` | — | `0` désactive la carte des limites de forfait (aucun appel réseau) et son onglet *Par modèle* (aucune lecture des transcripts) |
+| `CODEX_HOME` | `~/.codex` | dossier du CLI Codex : lecture seule de la session ChatGPT pour les limites 5 h et semaine (repli sur OpenClaw si absente ou expirée). Actualisation toutes les 5 min, désactivée par `MONITOR_PLAN_USAGE=0` |
 | `MONITOR_PLAN_TTL_MS` | `600000` | période d'interrogation du relevé d'usage ; l'API n'accorde qu'environ un appel toutes les 5 min, descendre plus bas fait limiter le compte |
 | `MONITOR_CI_STATE_DIR` | `~/ci-runner/etat` | fichiers d'état tenus par les hooks des runners de la CI locale (`<runner>.json`, `historique.jsonl`), voir *Jobs CI du mini PC* |
 | `MONITOR_CI_UNIT_RE` | `^gh-runner-[\w.-]+\.service$` | unités systemd `--user` traitées comme des runners GitHub Actions auto-hébergés |

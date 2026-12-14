@@ -263,6 +263,7 @@ export type Snapshot = {
   gateway: GatewayInfo;
   /** `null` quand la carte est désactivée (MONITOR_PLAN_USAGE=0) */
   plan: PlanUsage | null;
+  chatgpt: PlanUsage | null;
   /** répartition par modèle (onglet de la carte du forfait) ; `null` avec la carte */
   modelUsage: ModelUsage | null;
   agents: AgentNode[];

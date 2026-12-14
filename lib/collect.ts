@@ -1,3 +1,4 @@
+import { getChatGptUsage } from './chatgpt-usage';
 import fs from 'node:fs';
 import os from 'node:os';
 import { getPlanUsage } from './anthropic-usage';
@@ -1179,6 +1180,7 @@ export function collectAll(opts: { window?: number } = {}): { snapshot: Snapshot
       version: null,
     },
     plan,
+    chatgpt: getChatGptUsage(),
     modelUsage: getModelUsage(plan),
     agents,
     system: {
