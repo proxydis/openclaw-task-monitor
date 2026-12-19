@@ -27,6 +27,7 @@ import {
   type Transcript,
 } from './store';
 import { buildGraph, effortOfCmd, type GraphRuntime } from './graph';
+import { subagentState, subagentTitleText } from './subagent-row';
 import { beginTokenCycle, readDbTokens, readSessionTokens, readSessionTokensSince, sumTokens } from './token-usage';
 import type { AgentNode, GraphData, Msg, ProcInfo, Res, SessionNode, Snapshot, TaskNode, TokenUsage, UnitState } from './types';
 import { ZERO_RES } from './types';
@@ -861,13 +862,9 @@ export function collectAll(opts: { window?: number } = {}): { snapshot: Snapshot
           subagentKeys.add(s.child_session_key);
           const pids = sessionPids.get(s.child_session_key) ?? [];
           const live = pids.length > 0;
-          let st: UnitState;
-          if (live) st = 'running';
-          else if (s.pause_reason) st = 'paused';
-          else if (!s.ended_at) st = now - s.created_at < 12 * 3600 * 1000 ? 'running' : 'unknown';
-          else if (/kill|timeout|abort|cancel/i.test(s.ended_reason ?? '')) st = 'killed';
-          else if (/error|fail/i.test(s.ended_reason ?? '')) st = 'failed';
-          else st = 'done';
+          // sans fin enregistrée et lancé depuis plus de 12 h : terminé, « détail expiré », jamais « unknown »
+          const { state: st, expired } = subagentState(s, live, now);
+          const titleText = subagentTitleText(s);
           const r = res(pids, procs);
           const usage = tokensFor(s.child_session_key, metas.get(s.child_session_key)?.sessionId ?? null);
           const tasks = taskNodes(tasksBySession.get(s.child_session_key) ?? [], r, usage);
@@ -889,9 +886,9 @@ export function collectAll(opts: { window?: number } = {}): { snapshot: Snapshot
             key: s.child_session_key,
             sessionId: null,
             kind: 'subagent' as const,
-            title: shortTitle(s.label || s.task_name || s.task, 62),
+            title: titleText ? shortTitle(titleText, 62) : { k: 'session.subagentUntitled', p: { id: s.child_session_key.split(':').pop()?.slice(0, 8) ?? '?' } },
             subtitle: {
-              k: 'session.subagent',
+              k: expired ? 'session.subagentExpired' : 'session.subagent',
               p: {
                 extra: `${s.spawn_mode ? ` · ${s.spawn_mode}` : ''}${s.model ? ` · ${s.model.split('/').pop()}` : ''}`,
               },
