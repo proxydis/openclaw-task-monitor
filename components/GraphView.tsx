@@ -510,6 +510,14 @@ export function GraphView({
             <b>{data?.procCount ?? 0}</b> {t('graph.hud.procs')}
           </span>
           {err ? <span className="gv-chip e">{t('graph.err')}</span> : null}
+          {data?.ciGithub?.state === 'unavailable' ? (
+            <span
+              className="gv-chip w"
+              title={t('graph.hud.ghDownTip', { err: data.ciGithub.error ?? '—', at: clock(lang, data.ciGithub.fetchedAt) })}
+            >
+              {t('graph.hud.ghDown')}
+            </span>
+          ) : null}
         </div>
         {full && snap ? <SysStrip snap={snap} /> : null}
       </div>

@@ -125,6 +125,8 @@ Tout se règle par variables d'environnement.
 | `CODEX_HOME` | `~/.codex` | dossier du CLI Codex : lecture seule de la session ChatGPT pour les limites 5 h et semaine (repli sur OpenClaw si absente ou expirée). Actualisation toutes les 5 min, désactivée par `MONITOR_PLAN_USAGE=0` |
 | `MONITOR_PLAN_TTL_MS` | `600000` | période d'interrogation du relevé d'usage ; l'API n'accorde qu'environ un appel toutes les 5 min, descendre plus bas fait limiter le compte |
 | `MONITOR_CI_STATE_DIR` | `~/ci-runner/etat` | fichiers d'état tenus par les hooks des runners de la CI locale (`<runner>.json`, `historique.jsonl`), voir *Jobs CI du mini PC* |
+| `MONITOR_CI_GITHUB` | — | `0` coupe la lecture de la CI GitHub (aucun appel `gh`), voir *CI GitHub* |
+| `MONITOR_CI_GITHUB_REPOS` | — | dépôts GitHub suivis en plus (`owner/a,owner/b`) |
 | `MONITOR_CI_UNIT_RE` | `^gh-runner-[\w.-]+\.service$` | unités systemd `--user` traitées comme des runners GitHub Actions auto-hébergés |
 | `MONITOR_TRELLO_BOARD` | — | identifiant court du tableau Trello de l'onglet *Travail* ; vide : pas de Trello |
 | `CYCLE_LOT_CYCLES_DIR` | `~/agentic-dev/cycles` | états des cycles de lot (`<version>/etat.json`) et pouls du relais (`.veille.json`) écrits par `cycle-lot` ([agentic-dev](https://github.com/proxydis/agentic-dev)) |
@@ -201,7 +203,7 @@ Quand les runners GitHub Actions d'un lot tournent sur la machine (unités utili
   `sleep` qui tient le créneau) est compté dans le nœud de la PR ; le socle du runner reste dans
   le nœud du runner.
 - **Liens GitHub cliquables** (job, run, PR, vérifications de la PR) : ils s'ouvrent depuis
-  n'importe quel poste du réseau, le monitor n'appelle jamais GitHub.
+  n'importe quel poste du réseau ; cette partie locale n'appelle jamais GitHub.
 
 Sources : le journal de chaîne du lot (lignes `CI : …` de `ci_fin`), les fichiers d'état des
 hooks du runner (`MONITOR_CI_STATE_DIR`), le `.runner` du répertoire d'installation, et le
@@ -209,6 +211,35 @@ cgroup de l'unité sous `/sys/fs/cgroup/user.slice/user-<uid>.slice/user@<uid>.s
 Une fiche « en attente » ou « en cours » alors que le runner n'a plus de process `Runner.Worker`
 est affichée comme un job interrompu. `node scripts/verif-ci-local.mts` vérifie l'analyse hors
 serveur.
+
+### CI GitHub (jobs exécutés sur d'autres machines)
+
+Les jobs qui tournent sur d'autres machines, ou sur des runners locaux sans hook d'état, sont
+invisibles pour la CI locale. La vue
+Graph lit donc aussi les runs GitHub Actions des dépôts suivis, **en lecture seule** par le `gh`
+déjà authentifié de la machine (`gh api --method GET`, aucun jeton lu ni stocké par le monitor) :
+
+- **Un nœud par run** (« CI GitHub · back · Back CI/CD · #331 ») : sous la PR de l'étape CI du
+  lot, sinon sous le lot de sa branche, sinon sous la gateway ; en cours (« tests-1 @ runner-a ·
+  3/7 jobs finis »), en file, vert ou rouge (jobs rouges), avec liens run / PR / vérifications.
+- **Un nœud par job non sauté** (« tests-2 · runner-a ») : en file, en cours, succès, échec,
+  annulé, avec le runner qui l'exécute, ses heures et sa durée. Les jobs sautés sont listés dans
+  le panneau du run.
+- **Nœud de PR de l'étape CI** : tant que le journal n'a pas de verdict et qu'aucune fiche de
+  runner local ne porte la PR, son sous-titre reprend l'état du run GitHub.
+
+Suivis : les dépôts des runners locaux (`.runner`), les branches du lot (`etapes.txt`, dépôts
+résolus par les `REPO_<X>=` de `lot.conf`) et les PR du journal de chaîne. Sont montrés tous les
+runs pas finis, et le dernier run fini de chaque workflow pendant 12 h pour une branche ou PR
+suivie, 30 min pour les autres (vue « inactifs »). Un run fini entièrement sauté n'est pas montré.
+
+Jamais pendant le rendu : le graphe montre le dernier instantané, rafraîchi en tâche de fond
+toutes les 30 s quand un run est en cours, 90 s au repos, 2 min après un échec, 15 min si le quota
+API est atteint ; 12 s au plus par appel, 16 appels au plus par passage, jobs des runs finis mis en
+cache. Si `gh` échoue (absent, non authentifié, réseau, quota), le reste du graphe ne change pas
+et un indicateur discret « CI GitHub indisponible » apparaît dans le bandeau (cause et dernière
+lecture réussie en infobulle). `node scripts/verif-ci-github.mts` vérifie l'analyse et le cache
+avec un faux `gh`.
 
 ### Cycle de lot (relais de `cycle-lot`)
 

@@ -69,6 +69,8 @@
 .gv-chip.j { border-color: rgba(251, 191, 36, .35); } .gv-chip.j b { color: var(--c-job); }
 .gv-chip.p { border-color: rgba(45, 212, 191, .35); } .gv-chip.p b { color: var(--c-infra); }
 .gv-chip.e { border-color: rgba(248, 113, 113, .5); color: var(--err); }
+/* indicateur discret : la CI GitHub n'a pas pu être lue, le reste du graphe est à jour */
+.gv-chip.w { border-style: dashed; opacity: .75; }
 
 /* ---- indicateurs système compacts : sur la ligne des pastilles, en haut à droite du plein écran ---- */
 .gv-sysbar {

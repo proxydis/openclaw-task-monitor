@@ -360,4 +360,6 @@ export type GraphData = {
   procCount: number;
   /** `true` si le graphe contient aussi les unités inactives ou terminées récentes */
   inactive: boolean;
+  /** état de la lecture de la CI GitHub (`ci-github.ts`) : `unavailable` affiche un indicateur discret */
+  ciGithub?: { state: 'off' | 'idle' | 'ok' | 'unavailable'; fetchedAt: number | null; error: string | null };
 };

@@ -123,6 +123,8 @@ Every setting goes through environment variables.
 | `CODEX_HOME` | `~/.codex` | Codex CLI directory: read-only ChatGPT session for 5h and weekly limits (OpenClaw fallback if missing or expired). Refreshes every 5 min, disabled by `MONITOR_PLAN_USAGE=0` |
 | `MONITOR_PLAN_TTL_MS` | `600000` | polling interval of the usage endpoint; the API grants about one call every 5 min, going lower gets the account rate-limited |
 | `MONITOR_CI_STATE_DIR` | `~/ci-runner/etat` | state files written by the local CI runner hooks (`<runner>.json`, `historique.jsonl`), see *Local CI jobs* |
+| `MONITOR_CI_GITHUB` | — | `0` disables GitHub CI reading (no `gh` call), see *GitHub CI* |
+| `MONITOR_CI_GITHUB_REPOS` | — | extra GitHub repositories to watch (`owner/a,owner/b`) |
 | `MONITOR_CI_UNIT_RE` | `^gh-runner-[\w.-]+\.service$` | systemd `--user` units treated as self-hosted GitHub Actions runners |
 | `MONITOR_TRELLO_BOARD` | — | short id of the Trello board shown in the *Work* tab; empty: no Trello |
 | `CYCLE_LOT_CYCLES_DIR` | `~/agentic-dev/cycles` | batch cycle states (`<version>/etat.json`) and relay heartbeat (`.veille.json`) written by `cycle-lot` ([agentic-dev](https://github.com/proxydis/agentic-dev)) |
@@ -197,13 +199,40 @@ units), the Graph view shows them without any network call:
   (and the `sleep` holding the slot) is accounted on the PR node; the runner base processes
   stay on the runner node.
 - **Clickable GitHub links** (job, run, PR, PR checks): they open from any machine of the
-  network, the monitor itself never calls GitHub.
+  network; this local part never calls GitHub.
 
 Sources: the batch chain log (`CI : …` lines written by `ci_fin`), the runner hook state files
 (`MONITOR_CI_STATE_DIR`), `.runner` in the runner install directory, and the unit cgroup under
 `/sys/fs/cgroup/user.slice/user-<uid>.slice/user@<uid>.service/app.slice/`. A state file
 saying “queued” or “running” while the runner has no `Runner.Worker` process is shown as an
 interrupted job. `node scripts/verif-ci-local.mts` checks the parsing offline.
+
+### GitHub CI (jobs running on other machines)
+
+Jobs that run on other machines, or on local runners without the state hook, are invisible to
+local CI. The Graph view therefore also reads the GitHub Actions runs of the watched repositories, **read-only**, through the
+machine's already authenticated `gh` (`gh api --method GET`; the monitor reads or stores no token):
+
+- **One node per run** (“GitHub CI · back · Back CI/CD · #331”): under the batch CI-step PR,
+  else under the batch of its branch, else under the gateway; running (“tests-1 @ runner-a ·
+  3/7 jobs finished”), queued, green or red (red jobs), with run / PR / checks links.
+- **One node per non-skipped job** (“tests-2 · runner-a”): queued, running, success, failure,
+  cancelled, with the runner executing it, its times and duration. Skipped jobs are listed on
+  the run panel.
+- **Batch CI-step PR node**: while the chain log has no verdict and no local runner state file
+  carries the PR, its subtitle shows the GitHub run state.
+
+Watched: repositories of the local runners (`.runner`), batch branches (`etapes.txt`, repos
+resolved through the `REPO_<X>=` lines of `lot.conf`) and chain-log PRs. Shown: every unfinished
+run, and the last finished run of each workflow for 12 h on a watched branch or PR, 30 min
+otherwise (“inactive” view). A finished, fully skipped run is not shown.
+
+Never during rendering: the graph shows the last snapshot, refreshed in the background every
+30 s while a run is active, 90 s when idle, 2 min after a failure, 15 min once the API quota is
+hit; at most 12 s per call and 16 calls per pass, jobs of finished runs cached. When `gh` fails
+(missing, not authenticated, network, quota) the rest of the graph is unaffected and a discreet
+“GitHub CI unavailable” chip appears in the HUD (cause and last successful read in its tooltip).
+`node scripts/verif-ci-github.mts` checks parsing and caching with a fake `gh`.
 
 ### Batch cycle (`cycle-lot` relay)
 

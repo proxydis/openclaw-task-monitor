@@ -8,12 +8,14 @@ import {
   ciLinks,
   ciMemFacts,
   ciPrView,
+  ghRepoOf,
   parseCiChain,
   readCiRunners,
   shortRepo,
   type CiRunner,
   type CiStep,
 } from './ci-local';
+import { ciGithub, extraRepos, ghJobView, ghRunView, isRepo, type GhRun, type GhTargets } from './ci-github';
 import { claudeProjectsDir } from './claude-cli';
 import {
   baseStep,
@@ -67,6 +69,10 @@ import { ZERO_RES } from './types';
  * runners `gh-runner-*` lus dans leur cgroup et fichiers d'état de leurs hooks. Leurs process
  * suivent la même règle : le job d'une PR de lot va sous la voie FIN, tout le reste de l'unité
  * dans le nœud du runner.
+ *
+ * Et la CI GitHub (`ci-github.ts`) : runs et jobs des dépôts suivis, avec le runner qui les
+ * exécute, y compris sur d'autres machines que celle du monitor. Lus en tâche de fond par `gh`, jamais
+ * pendant le rendu : le graphe montre le dernier instantané. Ces nœuds n'ont aucun process.
  */
 
 /** Process d'exécution agent (`claude`, `codex`, `gemini`) et ce qu'on en sait. */
@@ -211,9 +217,14 @@ type LotInfo = {
   finFiles: string[] | null;
   /** fin globale des files parallèles de la FIN */
   finEnd: { ts: number | null; rc: number } | null;
+  /** `REPO_BACK=/…/app-back` de `lot.conf` : colonne dépôt d'`etapes.txt` (`back`) → répertoire (`app-back`) */
+  repoDirs: Map<string, string>;
 };
 
 const lotCache = new Map<string, { sig: string; info: LotInfo | null }>();
+
+/** Marge entre la réouverture d'une PR par `ci_fin` et la création de son run GitHub (horloges). */
+const CI_GH_SLACK_MS = 120_000;
 
 function readTailText(file: string, bytes: number): string {
   const fd = fs.openSync(file, 'r');
@@ -259,7 +270,9 @@ function readLot(lotDir: string, mode: string): LotInfo | null {
     const start = text.lastIndexOf(`##### ${prefix} ${mode} lancée`);
     if (start >= 0) text = text.slice(start);
     const { lanes, finFiles, finEnd } = parseLaneLines(text, steps);
-    const info: LotInfo = { prefix, logs, steps, lanes, trello, ci: parseCiChain(text, prefix), finFiles, finEnd };
+    const repoDirs = new Map<string, string>();
+    for (const m of conf.matchAll(/^\s*(?:export\s+)?REPO_([A-Z0-9_]+)=(\S+)/gm)) repoDirs.set(m[1].toLowerCase(), path.basename(m[2].replace(/["';]/g, '')));
+    const info: LotInfo = { prefix, logs, steps, lanes, trello, ci: parseCiChain(text, prefix), finFiles, finEnd, repoDirs };
     lotCache.set(chain, { sig, info });
     return info;
   } catch {
@@ -435,6 +448,27 @@ export function buildGraph(ctx: GraphCtx): GraphData {
   /** runner → nœud de PR qui a pris son job (le nœud du runner n'y garde que son socle) */
   const ciAttached = new Map<string, string>();
 
+  // CI GitHub : dernier instantané (lu en tâche de fond) et cibles relevées pendant ce passage
+  const gh = ciGithub();
+  const ghSnap = gh.snapshot();
+  const ghTargets: GhTargets = {
+    repos: [...new Set([...ciRunners.map((r) => r.repo).filter((r): r is string => !!r && isRepo(r)), ...extraRepos()])],
+    branches: [],
+    prs: [],
+  };
+  /** `<repo>:<branche>` d'un lot → nœud du lot */
+  const ghBranchParent = new Map<string, string>();
+  /** `<repo>#<n>` d'une PR de l'étape CI → nœud de la PR, et heure de réouverture */
+  const ghPrParent = new Map<string, { id: string; since: number }>();
+  const ghAddRepo = (repo: string) => {
+    if (isRepo(repo) && !ghTargets.repos.includes(repo)) ghTargets.repos.push(repo);
+  };
+  /** dernier run GitHub d'une PR depuis `since` */
+  const ghRunOfPr = (repo: string, n: number, since: number): GhRun | null =>
+    ghSnap.runs
+      .filter((r) => r.repo === repo && r.prs.includes(n) && (r.createdAt ?? 0) >= since)
+      .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))[0] ?? null;
+
   // runtime vivant par session : le plus récent l'emporte
   const runtimeByKey = new Map<string, GraphRuntime>();
   for (const r of ctx.runtimes) {
@@ -583,6 +617,20 @@ export function buildGraph(ctx: GraphCtx): GraphData {
 
   const laneNodes = (lot: LotInfo, pidsByPhase: Map<string, number[]>, t: TaskNode, parentId: string): void => {
     const unitUp = t.state === 'running';
+    // CI GitHub : branches du lot (dépôt d'`etapes.txt` résolu par `lot.conf`, sinon par les runners) et PR de l'étape CI
+    for (const st of lot.steps.values()) {
+      const dir = lot.repoDirs.get(st.repo) ?? ciRunners.find((r) => r.repo && shortRepo(r.repo) === st.repo)?.repo ?? null;
+      if (!dir || !st.branch || st.branch === '-') continue;
+      const repo = ghRepoOf(dir, ciRunners, ciOwner);
+      ghAddRepo(repo);
+      if (!ghTargets.branches.some((b) => b.repo === repo && b.branch === st.branch)) ghTargets.branches.push({ repo, branch: st.branch });
+      ghBranchParent.set(`${repo}:${st.branch}`, parentId);
+    }
+    for (const p of lot.ci?.prs ?? []) {
+      const repo = ghRepoOf(p.dir, ciRunners, ciOwner);
+      ghAddRepo(repo);
+      ghTargets.prs.push({ repo, n: p.n });
+    }
     const phases = [...new Set([...lot.lanes.keys(), ...pidsByPhase.keys()])].sort();
     // étape CI : chaque PR sous la file FIN de son dépôt (`FIN-back`), sinon sous la première voie FIN
     const finLanes = phases.filter(isFinLane);
@@ -695,6 +743,14 @@ export function buildGraph(ctx: GraphCtx): GraphData {
       const list = runner ? procsOf(runner.jobPids) : [];
       const facts: GraphNode['facts'] = [...v.facts];
       if (runner) facts.push(...ciMemFacts(runner.mem));
+      // sans fiche de runner local (jobs sur une autre machine) : ce que GitHub dit du run de la PR
+      const since = (p.ts ?? step.startTs ?? 0) - CI_GH_SLACK_MS;
+      const ghRun = ghRunOfPr(v.repo, v.n, since);
+      if (v.state === 'running' && !v.job && ghRun) {
+        const rv = ghRunView(ghRun);
+        v.sub = rv.sub;
+        if (rv.runners.length) facts.push({ k: 'graph.f.runners', v: rv.runners.join(', ') });
+      }
       const id = push({
         id: `ci:${laneId}:${v.short}:${v.n}`,
         parent: laneId,
@@ -717,6 +773,87 @@ export function buildGraph(ctx: GraphCtx): GraphData {
         noteIsError: v.noteIsError,
       });
       if (runner) ciAttached.set(runner.name, id);
+      ghPrParent.set(`${v.repo}#${v.n}`, { id, since });
+    }
+  };
+
+  const ghRunNode = (run: GhRun): void => {
+    const rv = ghRunView(run);
+    const prParent = run.prs.map((n) => ghPrParent.get(`${run.repo}#${n}`)).find((x) => x && (run.createdAt ?? 0) >= x.since);
+    const parent = prParent?.id ?? ghBranchParent.get(`${run.repo}:${run.branch}`) ?? 'gw';
+    const short = shortRepo(run.repo);
+    const target = run.prs.length ? run.prs.map((n) => `#${n}`).join(' ') : run.branch || '?';
+    const facts: GraphNode['facts'] = [
+      { k: 'graph.f.repo', v: `https://github.com/${run.repo}` },
+      { k: 'graph.f.workflow', v: run.workflow },
+      { k: 'graph.f.event', v: run.event },
+      { k: 'graph.f.branch', v: run.branch },
+    ];
+    if (run.sha) facts.push({ k: 'graph.f.sha', v: run.sha.slice(0, 10) });
+    if (run.attempt > 1) facts.push({ k: 'graph.f.attempt', v: String(run.attempt) });
+    if (rv.runners.length) facts.push({ k: 'graph.f.runners', v: rv.runners.join(', ') });
+    if (rv.red.length) facts.push({ k: 'graph.f.redJobs', v: rv.red.join(', ') });
+    if (rv.skipped.length) facts.push({ k: 'graph.f.skippedJobs', v: rv.skipped.join(', ') });
+    if (run.url) facts.push({ k: 'graph.f.runUrl', v: run.url });
+    for (const n of run.prs) {
+      const base = `https://github.com/${run.repo}/pull/${n}`;
+      facts.push({ k: 'graph.f.prUrl', v: base }, { k: 'graph.f.checksUrl', v: `${base}/checks` });
+    }
+    if (ghSnap.fetchedAt) facts.push({ k: 'graph.f.ghFetched', v: String(ghSnap.fetchedAt), fmt: 'clock' });
+    const running = rv.state === 'running';
+    const ends = (run.jobs ?? []).map((j) => j.endedAt ?? 0);
+    const runId = push({
+      id: `ci:gh:${run.repo}:${run.id}`,
+      parent,
+      role: 'job',
+      kind: 'ci',
+      label: { k: 'graph.gh.run', p: { repo: short, wf: run.workflow, target } },
+      sub: rv.sub,
+      state: rv.state,
+      startedAt: run.createdAt,
+      endedAt: running ? null : ends.length ? Math.max(...ends) || run.updatedAt : run.updatedAt,
+      model: null,
+      effort: null,
+      activity: REDACT ? NONE : { type: 'job', text: `${run.repo} · ${run.workflow} · ${run.branch}` },
+      usage: null,
+      turnUsage: null,
+      res: ZERO_RES,
+      procs: [],
+      facts,
+      note: rv.red.length ? { k: 'graph.gh.run.red', p: { c: run.conclusion ?? '?', red: rv.red.join(', ') } } : null,
+      noteIsError: rv.state === 'failed',
+    });
+    for (const j of rv.shown) {
+      const jv = ghJobView(j);
+      const jf: GraphNode['facts'] = [{ k: 'graph.f.runner', v: j.runner ?? '—' }, { k: 'graph.f.ghState', v: j.conclusion ?? j.status }];
+      if (j.startedAt) jf.push({ k: 'graph.f.jobStarted', v: String(j.startedAt), fmt: 'clock' });
+      if (j.startedAt) {
+        const until = j.endedAt ?? (jv.state === 'running' ? now : null);
+        if (until) jf.push({ k: 'graph.f.ranFor', v: String(Math.max(0, until - j.startedAt)), fmt: 'dur' });
+      }
+      if (j.endedAt) jf.push({ k: 'graph.f.jobEnded', v: String(j.endedAt), fmt: 'clock' });
+      if (j.url) jf.push({ k: 'graph.f.jobUrl', v: j.url });
+      push({
+        id: `${runId}:${j.id}`,
+        parent: runId,
+        role: 'job',
+        kind: 'ci',
+        label: j.runner ? { k: 'graph.gh.job', p: { job: j.name, runner: j.runner } } : j.name,
+        sub: jv.sub,
+        state: jv.state,
+        startedAt: j.startedAt,
+        endedAt: j.endedAt,
+        model: null,
+        effort: null,
+        activity: NONE,
+        usage: null,
+        turnUsage: null,
+        res: ZERO_RES,
+        procs: [],
+        facts: jf,
+        note: null,
+        noteIsError: jv.state === 'failed',
+      });
     }
   };
 
@@ -1067,6 +1204,11 @@ export function buildGraph(ctx: GraphCtx): GraphData {
   // --- runners de la CI locale, après les lots : le job d'une PR de lot est déjà rangé sous sa voie FIN
   for (const r of ciRunners) runnerNode(r);
 
+  // --- CI GitHub : un nœud par run (sous la PR de l'étape CI, sinon sous le lot de sa branche, sinon
+  // sous la gateway) et un par job non sauté, avec le runner qui l'exécute. Aucun process.
+  for (const run of ghSnap.runs) ghRunNode(run);
+  void gh.want(ghTargets, now);
+
   // --- cycle de lot (`cycle-lot` et son relais systemd) : un nœud par lot sous le relais, et les runs
   // GitHub qu'il attend. Ces attentes n'ont aucun process : sans ces nœuds, un lot en attente de sa CI
   // de release ou de sa mise en production ne laisserait aucune trace dans le graphe.
@@ -1226,7 +1368,14 @@ export function buildGraph(ctx: GraphCtx): GraphData {
     }
   }
 
-  return { ts: now, nodes, procCount: placed.size, inactive: true };
+  const ciGh = gh.snapshot();
+  return {
+    ts: now,
+    nodes,
+    procCount: placed.size,
+    inactive: true,
+    ciGithub: { state: ciGh.state, fetchedAt: ciGh.fetchedAt, error: REDACT ? null : ciGh.error },
+  };
 }
 
 // ---------------------------------------------------------------- filtrage
