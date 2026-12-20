@@ -1,0 +1,15 @@
+[Unit]
+Description=OpenClaw Monitor visibility check timer (every 5 minutes)
+Documentation=https://github.com/proxydis/openclaw-task-monitor
+
+[Timer]
+# The monitor needs a few passes (and one GitHub read) after a restart before its coherence
+# check is meaningful: start 3 minutes after boot, then every 5 minutes.
+OnBootSec=3min
+OnUnitInactiveSec=5min
+AccuracySec=30s
+Persistent=false
+Unit=openclaw-monitor-visibilite.service
+
+[Install]
+WantedBy=timers.target

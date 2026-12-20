@@ -1,0 +1,23 @@
+[Unit]
+Description=OpenClaw Monitor visibility check (invisible-work guard, journal only)
+Documentation=https://github.com/proxydis/openclaw-task-monitor
+# Read-only: asks the running monitor for /api/graph?inactive=1 and checks its `coherence`
+# field. On a gap (running work not displayed for more than 2 passes), or when the monitor does
+# not answer or no longer publishes `coherence`, it writes to the journal with
+# `logger -t openclaw-monitor` and exits 1. It never restarts anything and sends no message
+# outside the machine (the healthcheck does not alert either, so this stays separate from it).
+#   journalctl --user -t openclaw-monitor
+# Not installed by `install.sh`: copy it to ~/.config/systemd/user/ with the timer to opt in.
+
+[Service]
+Type=oneshot
+# Replace __APP_DIR__ with the absolute path of the repo and __NODE__ with the absolute path of
+# a Node >= 22.18 (`command -v node`): the script is TypeScript run by Node's type stripping.
+Environment=PORT=3200
+WorkingDirectory=__APP_DIR__
+ExecStart=__NODE__ --no-warnings __APP_DIR__/scripts/verif-visibilite.mts --log
+# exit 1 (gap found) leaves the unit "failed": also visible in `systemctl --user --failed`
+MemoryMax=100M
+CPUWeight=10
+Nice=10
+TimeoutStartSec=30
