@@ -239,3 +239,65 @@ export function jobCommand(j: SystemdJob): string {
   const cmd = (m ? m[1] : (j.execStart ?? '')).trim();
   return cmd || j.description;
 }
+
+// ---------------------------------------------------------------- unités de travail (contrôle de cohérence)
+
+/** Unité `--user` transitoire en cours : du travail lancé par `systemd-run`, quel que soit son nom. */
+export type WorkUnit = {
+  unit: string;
+  description: string;
+  startedAt: number | null;
+  pids: number[];
+};
+
+const WORK_UNITS_TTL_MS = 5_000;
+let workUnitsCache: { at: number; units: WorkUnit[] } | null = null;
+/** `Transient` ne change pas pendant la vie d'une unité : une unité installée n'est relue qu'une fois */
+const notTransient = new Set<string>();
+
+/** Bloc `systemctl show` d'unités en cours → unités transitoires (les autres sont mémorisées comme installées). */
+export function parseWorkUnits(shown: string, pidsOf: (cg: string | undefined) => number[] = cgroupPids): WorkUnit[] {
+  const out: WorkUnit[] = [];
+  for (const block of shown.split(/\n\s*\n/)) {
+    const kv: Record<string, string> = {};
+    for (const line of block.split('\n')) {
+      const i = line.indexOf('=');
+      if (i > 0) kv[line.slice(0, i)] = line.slice(i + 1);
+    }
+    if (!kv.Id) continue;
+    if (kv.Transient !== 'yes') {
+      notTransient.add(kv.Id);
+      continue;
+    }
+    out.push({
+      unit: kv.Id,
+      description: kv.Description || kv.Id,
+      startedAt: parseStamp(kv.ExecMainStartTimestamp) ?? parseStamp(kv.ActiveEnterTimestamp),
+      pids: pidsOf(kv.ControlGroup),
+    });
+  }
+  return out;
+}
+
+/**
+ * Unités `--user` transitoires en cours (`systemd-run`), attribuables à un agent ou non : la
+ * réalité (c) du contrôle « travail invisible ». Deux appels `systemctl` au plus, mis en cache
+ * `WORK_UNITS_TTL_MS` ; les PID sont relus dans le cgroup à chaque fois que le cache expire.
+ */
+export function collectWorkUnits(now = Date.now()): WorkUnit[] {
+  if (workUnitsCache && now - workUnitsCache.at < WORK_UNITS_TTL_MS) return workUnitsCache.units;
+  let names: string[] = [];
+  try {
+    const list = JSON.parse(sh(['--user', 'list-units', '--type=service', '--state=running', '--output=json'], 2500) || '[]');
+    names = (Array.isArray(list) ? list : [])
+      .map((u: { unit?: string }) => u.unit ?? '')
+      .filter((n: string) => n.endsWith('.service') && !INFRA.includes(n) && !notTransient.has(n));
+  } catch {
+    names = [];
+  }
+  const units = names.length
+    ? parseWorkUnits(sh(['--user', 'show', ...names, '--property=Id,Transient,Description,ControlGroup,ExecMainStartTimestamp,ActiveEnterTimestamp'], 3000))
+    : [];
+  workUnitsCache = { at: now, units };
+  return units;
+}

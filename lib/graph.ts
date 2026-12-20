@@ -15,7 +15,10 @@ import {
   type CiRunner,
   type CiStep,
 } from './ci-local';
-import { ciGithub, extraRepos, ghJobView, ghRunView, isRepo, type GhRun, type GhTargets } from './ci-github';
+import { ciGithub, defaultRepos, extraRepos, ghJobView, ghRunView, isRepo, runActive, runFailed, runPinned, type GhRun, type GhTargets } from './ci-github';
+import { cliName, cliPrompt, cliService, compactDur, cwdLabel, launcherLabel, launcherOfCgroup, promptHead, topCliPids } from './cli-procs';
+import { checkCoherence, type CohReality } from './coherence';
+import type { WorkUnit } from './systemd-jobs';
 import { claudeProjectsDir } from './claude-cli';
 import {
   baseStep,
@@ -32,7 +35,7 @@ import {
   type ReelRun,
 } from './lot-chain';
 import { RELAY_UNIT, readCycles } from './cycle-lot';
-import { unitOfPid, type RawProc } from './procs';
+import { childIndex, unitOfPid, type RawProc } from './procs';
 import { OC_HOME, REDACT } from './store';
 import { readSessionTokens, sumTokens } from './token-usage';
 import type {
@@ -96,7 +99,33 @@ export type GraphCtx = {
   browserPids: number[];
   runtimes: GraphRuntime[];
   looseByAgent: Map<string, number[]>;
+  /** unités `--user` transitoires en cours (`systemd-run`) : nœud garanti, et réalité (c) du contrôle de cohérence */
+  workUnits?: WorkUnit[];
+  /**
+   * cgroup (première ligne de `/proc/<pid>/cgroup`) et répertoire de travail d'un process ; par
+   * défaut lus dans `/proc`, injectés par les vérifications
+   */
+  pidMeta?: (pid: number) => { cgroup: string | null; cwd: string | null };
 };
+
+function procMeta(pid: number): { cgroup: string | null; cwd: string | null } {
+  let cgroup: string | null = null;
+  let cwd: string | null = null;
+  try {
+    cgroup = fs.readFileSync(`/proc/${pid}/cgroup`, 'utf8').split('\n')[0] ?? null;
+  } catch {
+    /* process disparu */
+  }
+  try {
+    cwd = fs.readlinkSync(`/proc/${pid}/cwd`);
+  } catch {
+    /* process d'un autre utilisateur ou disparu */
+  }
+  return { cgroup, cwd };
+}
+
+/** écarts du contrôle de cohérence d'un passage à l'autre (hystérésis de `checkCoherence`) */
+let cohStreaks: ReadonlyMap<string, number> = new Map();
 
 /** Niveau d'effort du CLI (`--effort <niveau>`), `null` quand le drapeau est absent. */
 export function effortOfCmd(cmd: string): string | null {
@@ -442,6 +471,118 @@ export function buildGraph(ctx: GraphCtx): GraphData {
   };
   const NONE: GraphActivity = { type: 'none', text: null };
 
+  // --- agents CLI (`claude`, `codex`, `gemini`) : un nœud par process racine vivant, quel que soit
+  // son lanceur (cf. `cli-procs.ts`). Les helpers servent aux jobs (enrichissement) et au passage final.
+  const metaCache = new Map<number, { cgroup: string | null; cwd: string | null }>();
+  const metaOf = (pid: number) => {
+    let m = metaCache.get(pid);
+    if (!m) metaCache.set(pid, (m = (ctx.pidMeta ?? procMeta)(pid)));
+    return m;
+  };
+  const cliRoots = new Set(topCliPids(procs));
+  let kidsIdx: Map<number, number[]> | null = null;
+  /** sous-arbre d'un process, limité aux process encore libres (et à `within` s'il est donné) */
+  const freeSubtree = (root: number, within?: Set<number>, ignorePlaced = false): number[] => {
+    kidsIdx ??= childIndex(procs);
+    const out: number[] = [];
+    const stack = [root];
+    const seen = new Set<number>();
+    while (stack.length) {
+      const q = stack.pop()!;
+      if (seen.has(q) || (!ignorePlaced && placed.has(q)) || (within && !within.has(q))) continue;
+      seen.add(q);
+      out.push(q);
+      // un autre agent CLI racine a son propre nœud
+      for (const c of kidsIdx.get(q) ?? []) if (!cliRoots.has(c)) stack.push(c);
+    }
+    return out;
+  };
+  const homeDir = os.homedir();
+  /** agent dont le workspace contient ce répertoire (le plus spécifique), sinon `null` */
+  const agentOfCwd = (cwd: string | null): string | null => {
+    if (!cwd) return null;
+    let best: { id: string; len: number } | null = null;
+    for (const a of ctx.agents) {
+      const ws = a.workspace?.replace(/\/+$/, '');
+      if (!ws || !(cwd === ws || cwd.startsWith(`${ws}/`))) continue;
+      if (!best || ws.length > best.len) best = { id: `a:${a.id}`, len: ws.length };
+    }
+    return best?.id ?? null;
+  };
+  /** lanceur lisible d'un process d'après son cgroup (`lot-demo-impl`, `session-2`) */
+  const launcherOf = (pid: number): { unit: string | null; label: string | null } => {
+    const { unit, scope } = launcherOfCgroup(metaOf(pid).cgroup ?? '');
+    return { unit, label: launcherLabel(unit, scope) };
+  };
+  /** titre d'un agent CLI : début du prompt, sinon répertoire de travail */
+  const cliTitle = (pid: number): { label: Msg; prompt: string | null; name: string } => {
+    const p = procs.get(pid);
+    const name = (p && cliName(p.cmd)) || 'claude';
+    const prompt = p ? cliPrompt(p.cmd) : null;
+    const cwd = metaOf(pid).cwd;
+    const head = prompt ? promptHead(prompt) : '';
+    return {
+      name,
+      prompt,
+      label:
+        head ||
+        (p && cliService(p.cmd) ? `${name} ${cliService(p.cmd)}` : null) ||
+        (cwd ? { k: 'graph.cli.inDir', p: { cli: name, dir: cwdLabel(cwd, homeDir) } } : name),
+    };
+  };
+  const cliFacts = (pid: number, launcher: string | null): GraphNode['facts'] => {
+    const p = procs.get(pid);
+    const t = cliTitle(pid);
+    const cwd = metaOf(pid).cwd;
+    const f: GraphNode['facts'] = [
+      { k: 'graph.f.cli', v: t.name },
+      { k: 'graph.f.pid', v: String(pid) },
+    ];
+    if (launcher) f.push({ k: 'graph.f.launcher', v: launcher });
+    if (cwd) f.push({ k: 'graph.f.cwd', v: cwd });
+    if (t.prompt) f.push({ k: 'graph.f.prompt', v: promptHead(t.prompt, 240) });
+    if (p && /--resume[\s=]/.test(p.cmd)) f.push({ k: 'graph.f.session', v: p.cmd.match(/--resume[\s=]+(\S+)/)?.[1] ?? '' });
+    return f.filter((x) => x.v !== '');
+  };
+  /**
+   * Nœud d'un agent CLI racine. `id` : `cli:<pid>` par défaut, `u:<unité>` quand le nœud représente
+   * aussi l'unité transitoire qui le porte. Aucune lecture de transcript : seule la ligne de commande,
+   * le cgroup et le répertoire de travail sont lus.
+   */
+  const cliNode = (pid: number, parent: string, pids: number[], opts: { id?: string; launcher: string | null; startedAt?: number | null; unit?: string }): string => {
+    const p = procs.get(pid);
+    const t = cliTitle(pid);
+    const list = procsOf(pids);
+    const facts = cliFacts(pid, opts.launcher);
+    if (opts.unit) facts.unshift({ k: 'graph.f.unit', v: opts.unit });
+    const started = opts.startedAt ?? p?.startedAt ?? null;
+    return push({
+      id: opts.id ?? `cli:${pid}`,
+      parent,
+      role: 'job',
+      kind: 'cli',
+      label: t.label,
+      sub: { k: 'graph.cli.sub', p: { cli: t.name, launcher: opts.launcher ?? '—', dur: started ? compactDur(now - started) : '—' } },
+      state: 'running',
+      startedAt: started,
+      endedAt: null,
+      model: p ? modelOfCmd(p.cmd) : null,
+      effort: p && t.name === 'claude' ? (effortOfCmd(p.cmd) ?? 'default') : null,
+      effortSrc: p && t.name === 'claude' && !effortOfCmd(p.cmd) ? 'default' : undefined,
+      activity: t.prompt
+        ? { type: 'prompt', text: REDACT ? null : t.prompt.slice(0, CMD_MAX) }
+        : p
+          ? { type: 'command', text: REDACT ? null : p.cmd.slice(0, CMD_MAX) }
+          : NONE,
+      usage: null,
+      turnUsage: null,
+      res: resOf(list),
+      procs: list,
+      facts,
+      note: null,
+    });
+  };
+
   // runners de la CI locale : lus avant les lots, dont les PR revendiquent le job en cours
   const ciRunners = readCiRunners(procs);
   const ciOwner = ciRunners.map((r) => r.repo?.split('/')[0]).find(Boolean) ?? 'proxydis';
@@ -453,6 +594,8 @@ export function buildGraph(ctx: GraphCtx): GraphData {
   const ghSnap = gh.snapshot();
   const ghTargets: GhTargets = {
     repos: [...new Set([...ciRunners.map((r) => r.repo).filter((r): r is string => !!r && isRepo(r)), ...extraRepos()])],
+    // dépôts par défaut : lus même sans runner local ni lot, gardés seulement si `gh` les voit
+    optional: defaultRepos(),
     branches: [],
     prs: [],
   };
@@ -777,10 +920,19 @@ export function buildGraph(ctx: GraphCtx): GraphData {
     }
   };
 
+  /** nœud d'un lot (PR de l'étape CI, sinon branche du lot) qui revendique ce run, sinon `null` */
+  const ghLotParent = (run: GhRun): string | null => {
+    const prParent = run.prs.map((n) => ghPrParent.get(`${run.repo}#${n}`)).find((x) => x && (run.createdAt ?? 0) >= x.since);
+    return prParent?.id ?? ghBranchParent.get(`${run.repo}:${run.branch}`) ?? null;
+  };
+  /** nœud stable « CI GitHub · <dépôt> » sous la gateway : parent des runs qu'aucun lot ne revendique */
+  const ghRepoId = (repo: string) => `ci:ghrepo:${repo}`;
+
   const ghRunNode = (run: GhRun): void => {
     const rv = ghRunView(run);
-    const prParent = run.prs.map((n) => ghPrParent.get(`${run.repo}#${n}`)).find((x) => x && (run.createdAt ?? 0) >= x.since);
-    const parent = prParent?.id ?? ghBranchParent.get(`${run.repo}:${run.branch}`) ?? 'gw';
+    // le rattachement ne conditionne jamais l'existence du nœud : sans lot, le nœud du dépôt
+    const parent = ghLotParent(run) ?? ghRepoId(run.repo);
+    const pinned = runPinned(run, now);
     const short = shortRepo(run.repo);
     const target = run.prs.length ? run.prs.map((n) => `#${n}`).join(' ') : run.branch || '?';
     const facts: GraphNode['facts'] = [
@@ -822,6 +974,7 @@ export function buildGraph(ctx: GraphCtx): GraphData {
       facts,
       note: rv.red.length ? { k: 'graph.gh.run.red', p: { c: run.conclusion ?? '?', red: rv.red.join(', ') } } : null,
       noteIsError: rv.state === 'failed',
+      pinned,
     });
     for (const j of rv.shown) {
       const jv = ghJobView(j);
@@ -853,6 +1006,8 @@ export function buildGraph(ctx: GraphCtx): GraphData {
         facts: jf,
         note: null,
         noteIsError: jv.state === 'failed',
+        // les jobs rouges d'un échec épinglé restent visibles avec lui dans la vue active
+        pinned: pinned && jv.state === 'failed',
       });
     }
   };
@@ -1031,12 +1186,34 @@ export function buildGraph(ctx: GraphCtx): GraphData {
     const lanes = lot ? lanePids(lot, t.pids ?? []) : null;
     const reel = sysd && !lot ? reelOf(t, t.pids ?? []) : null;
     const laneSet = new Set([...(lanes?.values() ?? []), ...(reel?.passPids.values() ?? [])].flat());
-    const list = laneSet.size ? list0.filter((p) => !laneSet.has(p.pid)) : list0;
-    const claude = list.find((p) => isClaude(p.cmd));
+    let list = laneSet.size ? list0.filter((p) => !laneSet.has(p.pid)) : list0;
+    // agents CLI racines restés dans le job (hors voies de lot) : un seul → le job est enrichi de son
+    // prompt ; plusieurs (script de chaîne lancé à la main, reprise sans `run-lot.sh`) → un nœud par agent
+    const roots = live ? list.filter((p) => cliRoots.has(p.pid)).map((p) => p.pid) : [];
+    const rootPids = new Map<number, number[]>();
+    if (roots.length > 1) {
+      const within = new Set(list.map((p) => p.pid));
+      for (const r of roots) rootPids.set(r, freeSubtree(r, within, true));
+      const moved = new Set([...rootPids.values()].flat());
+      list = list.filter((p) => !moved.has(p.pid));
+    }
+    const claude = list.find((p) => isClaude(p.cmd)) ?? (roots.length ? list0.find((p) => p.pid === roots[0]) : undefined);
     const facts: GraphNode['facts'] = [];
     if (sysd) facts.push({ k: 'graph.f.unit', v: t.id.slice('systemd:'.length) });
     if (det) facts.push({ k: 'graph.f.pid', v: t.id.slice('detached:'.length) });
     if (t.kind === 'cron') facts.push({ k: 'graph.f.schedule', v: '' });
+    let sub: Msg | null = t.runtime;
+    if (roots.length === 1) {
+      const ti = cliTitle(roots[0]);
+      const cwd = metaOf(roots[0]).cwd;
+      if (ti.prompt) {
+        sub = { k: 'graph.cli.jobSub', p: { cli: ti.name, what: promptHead(ti.prompt) } };
+        facts.push({ k: 'graph.f.prompt', v: promptHead(ti.prompt, 240) });
+      } else if (cwd) {
+        sub = { k: 'graph.cli.jobSub', p: { cli: ti.name, what: cwdLabel(cwd, homeDir) } };
+      }
+      if (cwd) facts.push({ k: 'graph.f.cwd', v: cwd });
+    }
     let note: Msg | null = t.error ?? t.summary;
     let noteIsError = !!t.error;
     if (reel) {
@@ -1055,13 +1232,13 @@ export function buildGraph(ctx: GraphCtx): GraphData {
         note = { k: 'graph.reel.progress', p: { ok: run.passes.filter((p) => p.state !== 'running').length, n: run.passes.length } };
       }
     }
-    push({
+    const jobId = push({
       id: `j:${t.id}`,
       parent: `a:${agent.id}`,
       role: 'job',
       kind,
       label: t.title,
-      sub: t.runtime,
+      sub,
       state: t.state,
       startedAt: t.startedAt ?? t.createdAt,
       endedAt: t.endedAt,
@@ -1079,6 +1256,8 @@ export function buildGraph(ctx: GraphCtx): GraphData {
     });
     if (lot) laneNodes(lot, lanes ?? new Map(), t, `j:${t.id}`);
     if (reel) reelNodes(reel, t, `j:${t.id}`);
+    const unitName = sysd ? t.id.slice('systemd:'.length).replace(/\.service$/, '') : null;
+    for (const [r, pids] of rootPids) cliNode(r, jobId, pids, { launcher: unitName ?? launcherOf(r).label });
   };
 
   const sessionNode = (s: SessionNode, agent: AgentNode, parentId: string): void => {
@@ -1205,7 +1384,42 @@ export function buildGraph(ctx: GraphCtx): GraphData {
   for (const r of ciRunners) runnerNode(r);
 
   // --- CI GitHub : un nœud par run (sous la PR de l'étape CI, sinon sous le lot de sa branche, sinon
-  // sous la gateway) et un par job non sauté, avec le runner qui l'exécute. Aucun process.
+  // sous le nœud « CI GitHub · <dépôt> » de la gateway) et un par job non sauté, avec le runner qui
+  // l'exécute. Aucun process. Les runs montrés ne dépendent d'aucun lot (`pickRuns`).
+  const ghFallback = new Map<string, GhRun[]>();
+  for (const run of ghSnap.runs) {
+    if (ghLotParent(run)) continue;
+    ghFallback.set(run.repo, [...(ghFallback.get(run.repo) ?? []), run]);
+  }
+  for (const repo of [...new Set([...ghSnap.repos, ...ghFallback.keys()])].sort()) {
+    const runs = ghFallback.get(repo) ?? [];
+    const active = runs.filter(runActive).length;
+    const failed = runs.filter(runFailed).length;
+    push({
+      id: ghRepoId(repo),
+      parent: 'gw',
+      role: 'infra',
+      kind: 'ci',
+      label: { k: 'graph.gh.repo', p: { repo: shortRepo(repo) } },
+      sub: { k: 'graph.gh.repoSub', p: { n: runs.length, active, failed } },
+      state: active ? 'running' : runs.some((r) => runFailed(r) && runPinned(r, now)) ? 'failed' : 'idle',
+      startedAt: runs.reduce<number | null>((m, r) => (r.createdAt !== null && (m === null || r.createdAt < m) ? r.createdAt : m), null),
+      endedAt: null,
+      model: null,
+      effort: null,
+      activity: NONE,
+      usage: null,
+      turnUsage: null,
+      res: ZERO_RES,
+      procs: [],
+      facts: [
+        { k: 'graph.f.repo', v: `https://github.com/${repo}` },
+        ...(ghSnap.fetchedAt ? [{ k: 'graph.f.ghFetched', v: String(ghSnap.fetchedAt), fmt: 'clock' as const }] : []),
+      ],
+      note: null,
+      noteIsError: false,
+    });
+  }
   for (const run of ghSnap.runs) ghRunNode(run);
   void gh.want(ghTargets, now);
 
@@ -1289,6 +1503,61 @@ export function buildGraph(ctx: GraphCtx): GraphData {
     }
   }
 
+  // --- unités `systemd-run` qu'aucun agent ne revendique (nom libre) : un nœud chacune, avec ses
+  // process encore libres. Un agent CLI seul dans l'unité ne fait qu'un nœud avec elle (libellé : son
+  // prompt) ; plusieurs → un nœud par agent sous celui de l'unité.
+  for (const u of ctx.workUnits ?? []) {
+    if (ids.has(`j:systemd:${u.unit}`)) continue;
+    const free = u.pids.filter((pid) => procs.has(pid) && !placed.has(pid));
+    if (!free.length) continue;
+    const freeSet = new Set(free);
+    const roots = free.filter((pid) => cliRoots.has(pid));
+    const main = free.find((pid) => !freeSet.has(procs.get(pid)?.ppid ?? -1)) ?? free[0];
+    const parent = agentOfCwd(metaOf(roots[0] ?? main).cwd) ?? 'gw';
+    const name = u.unit.replace(/\.service$/, '');
+    if (roots.length === 1) {
+      cliNode(roots[0], parent, free, { id: `u:${u.unit}`, launcher: name, startedAt: u.startedAt, unit: u.unit });
+      continue;
+    }
+    const rootPids = new Map(roots.map((r) => [r, freeSubtree(r, freeSet)]));
+    const moved = new Set([...rootPids.values()].flat());
+    const list = procsOf(free.filter((pid) => !moved.has(pid)));
+    const top = list.find((q) => q.pid === main) ?? list[0];
+    const unitId = push({
+      id: `u:${u.unit}`,
+      parent,
+      role: 'job',
+      kind: 'systemd',
+      label: name,
+      sub: u.description !== u.unit ? u.description.replace(/^\[systemd-run\]\s*/, '').slice(0, 120) : { k: 'runtime.systemd' },
+      state: 'running',
+      startedAt: u.startedAt ?? top?.startedAt ?? null,
+      endedAt: null,
+      model: null,
+      effort: null,
+      activity: top ? { type: 'command', text: REDACT ? null : top.cmd.slice(0, CMD_MAX) } : NONE,
+      usage: null,
+      turnUsage: null,
+      res: resOf(list),
+      procs: list,
+      facts: [{ k: 'graph.f.unit', v: u.unit }],
+      note: null,
+    });
+    for (const [r, pids] of rootPids) cliNode(r, unitId, pids, { launcher: name });
+  }
+
+  // --- agents CLI racines vivants qu'aucun nœud ne porte encore (terminal, `nohup`, unité d'un job
+  // terminé…) : un nœud chacun, sous le nœud de son unité s'il existe, sinon sous l'agent dont le
+  // workspace contient son répertoire, sinon sous la gateway. Avant les services : un `claude` égaré
+  // dans le cgroup de la gateway a son propre nœud plutôt que d'être noyé dans `openclaw-gateway`.
+  for (const pid of cliRoots) {
+    if (placed.has(pid)) continue;
+    const l = launcherOf(pid);
+    const unitNode = l.unit ? [`j:systemd:${l.unit}`, `u:${l.unit}`].find((x) => ids.has(x)) : undefined;
+    const parent = unitNode ?? agentOfCwd(metaOf(pid).cwd) ?? 'gw';
+    cliNode(pid, parent, freeSubtree(pid), { launcher: l.label });
+  }
+
   // --- tout le reste d'OpenClaw : services systemd `openclaw-*`, puis process isolés
   const services = new Map<string, number[]>();
   const strays: number[] = [];
@@ -1357,7 +1626,7 @@ export function buildGraph(ctx: GraphCtx): GraphData {
   if (REDACT) {
     let n = 0;
     for (const g of nodes) {
-      if (g.kind === 'session' || g.kind === 'subagent' || g.kind === 'lane' || g.kind === 'ci' || g.kind === 'runner' || g.kind === 'cycle' || g.kind === 'systemd' || g.kind === 'detached' || g.kind === 'cron') {
+      if (g.kind === 'session' || g.kind === 'subagent' || g.kind === 'lane' || g.kind === 'ci' || g.kind === 'runner' || g.kind === 'cycle' || g.kind === 'cli' || g.kind === 'systemd' || g.kind === 'detached' || g.kind === 'cron') {
         n++;
         g.label = { k: g.kind === 'subagent' ? 'redact.subagent' : 'redact.session', p: { n } };
         g.sub = null;
@@ -1369,13 +1638,35 @@ export function buildGraph(ctx: GraphCtx): GraphData {
   }
 
   const ciGh = gh.snapshot();
-  return {
+  const graph: GraphData = {
     ts: now,
     nodes,
     procCount: placed.size,
     inactive: true,
     ciGithub: { state: ciGh.state, fetchedAt: ciGh.fetchedAt, error: REDACT ? null : ciGh.error },
   };
+
+  // --- garde-fou « travail invisible » : la réalité lue (agents CLI vivants, runs GitHub lus, unités
+  // de travail) contre la vue ACTIVE, celle qu'on regarde. Même instantané GitHub que les nœuds.
+  const reality: CohReality = {
+    now,
+    cli: [...cliRoots].filter((pid) => procs.has(pid)).map((pid) => {
+      const t = cliTitle(pid);
+      return { pid, label: typeof t.label === 'string' ? t.label : `${t.name} · ${metaOf(pid).cwd ?? '?'}` };
+    }),
+    gh: { state: ghSnap.state, runs: ghSnap.fetched },
+    units: (ctx.workUnits ?? []).map((u) => ({ unit: u.unit, pids: u.pids.filter((pid) => procs.has(pid)) })),
+  };
+  const coh = checkCoherence(reality, filterGraph(graph, false).nodes, cohStreaks);
+  cohStreaks = coh.streaks;
+  graph.coherence = REDACT
+    ? {
+        ...coh.coherence,
+        missing: coh.coherence.missing.map((m, i) => ({ ...m, id: m.kind === 'unit' ? `unit:#${i + 1}` : m.id, label: null })),
+        pending: coh.coherence.pending.map((m, i) => ({ ...m, id: m.kind === 'unit' ? `unit:#${i + 1}` : m.id, label: null })),
+      }
+    : coh.coherence;
+  return graph;
 }
 
 // ---------------------------------------------------------------- filtrage
@@ -1396,7 +1687,7 @@ export function filterGraph(g: GraphData, inactive: boolean): GraphData {
   const byId = new Map(g.nodes.map((n) => [n.id, n]));
   const keep = new Set<string>(['gw']);
   for (const n of g.nodes) {
-    if (!inactive && n.state !== 'running') continue;
+    if (!inactive && n.state !== 'running' && !n.pinned) continue;
     for (let cur: GraphNode | undefined = n; cur && !keep.has(cur.id); cur = cur.parent ? byId.get(cur.parent) : undefined) {
       keep.add(cur.id);
     }

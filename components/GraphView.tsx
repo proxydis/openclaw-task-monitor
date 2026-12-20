@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { GraphData, GraphNode, GraphProc, Snapshot, TokenUsage, UnitState } from '@/lib/types';
 import { stateLabel } from '@/lib/i18n';
+import { coherenceBanner } from '@/lib/coherence';
 import { useI18n } from './LangProvider';
 import { ago, clock, dur, lvl, mb, mbShort, resetIn, tokens, tokensFull } from './format';
 import './graph.css';
@@ -77,6 +78,7 @@ const KIND_RANK: Record<GraphNode['kind'], number> = {
   lane: 4,
   systemd: 4,
   cycle: 4,
+  cli: 5,
   ci: 5,
   detached: 5,
   cron: 6,
@@ -139,6 +141,8 @@ function visibleNodes(
   const byId = new Map(g.nodes.map((n) => [n.id, n]));
   const keep = new Set<string>();
   const wanted = (n: GraphNode): boolean => {
+    // épinglé (échec de CI de moins de 24 h) : visible même en « en cours seulement »
+    if (n.pinned) return true;
     if (f.runningOnly) return n.state === 'running';
     if (n.state === 'running') return true;
     if (n.state === 'idle' || n.state === 'scheduled' || n.state === 'paused' || n.state === 'unknown') return f.showIdle;
@@ -170,7 +174,7 @@ function collapse(
 ): VNode[] {
   const byParent = new Map<string, GraphNode[]>();
   for (const n of nodes) {
-    if (n.parent === null || n.state === 'running') continue;
+    if (n.parent === null || n.state === 'running' || n.pinned) continue;
     const arr = byParent.get(n.parent) ?? [];
     arr.push(n);
     byParent.set(n.parent, arr);
@@ -276,7 +280,10 @@ function Card({
   const title = cardTitle(n.kind === 'agent' ? String(n.label) : m(n.label));
   const modelBits = [n.model ? n.model.split('/').pop() : null, n.effort ? (n.effortSrc && n.effortSrc !== 'cli' ? `${n.effort}*` : n.effort) : null].filter(Boolean).join(' · ');
   // une voie montre son étape plutôt que son effort : c'est ce qui la distingue de sa voisine
-  const sub = n.kind === 'lane' ? (n.sub ? m(n.sub) : '') || modelBits : modelBits || (n.sub ? m(n.sub) : '');
+  // voie, agent CLI, job enrichi du prompt de son agent : le sous-titre (étape, lanceur et durée,
+  // début du prompt) dit plus que le modèle et l'effort, qui restent dans le panneau
+  const subFirst = n.kind === 'lane' || n.kind === 'cli' || (typeof n.sub === 'object' && n.sub?.k === 'graph.cli.jobSub');
+  const sub = subFirst ? (n.sub ? m(n.sub) : '') || modelBits : modelBits || (n.sub ? m(n.sub) : '');
   const tok = totalTokens(n.turnUsage ?? n.usage);
   const tokMark = (n.turnUsage ?? n.usage)?.approx ? '~' : '';
   // CI locale : étiquette « CI » à la place du rôle, plus courte, qui laisse la place au nom du runner
@@ -481,6 +488,9 @@ export function GraphView({
     });
   };
 
+  // garde-fou « travail invisible » : bandeau rouge persistant tant que le serveur signale un écart
+  const coh = coherenceBanner(data?.coherence);
+
   const counts = useMemo(() => {
     const c = { agents: 0, subagents: 0, jobs: 0 };
     for (const n of nodes) {
@@ -510,6 +520,18 @@ export function GraphView({
             <b>{data?.procCount ?? 0}</b> {t('graph.hud.procs')}
           </span>
           {err ? <span className="gv-chip e">{t('graph.err')}</span> : null}
+          {coh.level === 'ok' && data?.coherence ? (
+            <span
+              className="gv-chip ok"
+              title={t(data.coherence.ciChecked ? 'graph.coh.okTip' : 'graph.coh.okTipNoCi', {
+                procs: data.coherence.checked.procs,
+                ci: data.coherence.checked.ci,
+                units: data.coherence.checked.units,
+              })}
+            >
+              <i className="dot" aria-hidden="true" /> {t('graph.coh.ok')}
+            </span>
+          ) : null}
           {data?.ciGithub?.state === 'unavailable' ? (
             <span
               className="gv-chip w"
@@ -521,6 +543,20 @@ export function GraphView({
         </div>
         {full && snap ? <SysStrip snap={snap} /> : null}
       </div>
+      {coh.level === 'alert' ? (
+        <details className="gv-coh" role="alert">
+          <summary title={t('graph.coh.alertTip')}>⚠ {t('graph.coh.alert', { n: coh.n })}</summary>
+          <p>{t('graph.coh.alertTip')}</p>
+          <ul>
+            {coh.items.map((it) => (
+              <li key={it.id}>
+                <span className="k">{t(`graph.coh.kind.${it.kind}`)}</span> <code>{it.label ?? it.id}</code>{' '}
+                <span className="p">{t('graph.coh.passes', { n: it.passes })}</span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
       <div className="gv-tools">
         <button type="button" onClick={() => zoomBy(1.25)} aria-label={t('graph.zoomIn')} title={t('graph.zoomIn')}>
           +

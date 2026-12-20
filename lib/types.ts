@@ -1,3 +1,5 @@
+import type { Coherence } from './coherence';
+
 /**
  * Chaîne prête à afficher, ou message traduisible : `k` est une clé du catalogue
  * (`lib/i18n.ts`), `p` les paramètres du gabarit, `ts` un horodatage rendu en heure
@@ -296,6 +298,7 @@ export type GraphKind =
   | 'ci'
   | 'runner'
   | 'cycle'
+  | 'cli'
   | 'systemd'
   | 'detached'
   | 'cron'
@@ -351,6 +354,11 @@ export type GraphNode = {
   noteIsError: boolean;
   /** avancement d'un lot (cycle de lot) : cartes faites par le dev sur cartes du lot, d'après Trello */
   progress?: { done: number; total: number } | null;
+  /**
+   * gardé dans la vue active alors qu'il ne tourne pas : échec de CI GitHub de moins de 24 h
+   * (un échec récent est une information à voir, pas un reste à masquer)
+   */
+  pinned?: boolean;
 };
 
 export type GraphData = {
@@ -362,4 +370,6 @@ export type GraphData = {
   inactive: boolean;
   /** état de la lecture de la CI GitHub (`ci-github.ts`) : `unavailable` affiche un indicateur discret */
   ciGithub?: { state: 'off' | 'idle' | 'ok' | 'unavailable'; fetchedAt: number | null; error: string | null };
+  /** contrôle « travail invisible » (`coherence.ts`) : ce qui tourne sans être affiché */
+  coherence?: Coherence;
 };

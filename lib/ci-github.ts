@@ -14,8 +14,12 @@ import type { Msg, UnitState } from './types';
  * absent, réseau, quota) : l'instantané passe « indisponible », le graphe le signale d'un indicateur
  * discret et garde ce qu'il avait tant que c'est récent.
  *
- * Les dépôts, branches et PR suivis viennent de ce que le monitor lit déjà : `.runner` des
- * runners locaux, journal de chaîne et `etapes.txt` du lot. Rien n'est en dur.
+ * Les dépôts suivis viennent de ce que le monitor lit déjà (`.runner` des runners locaux),
+ * de `MONITOR_CI_GITHUB_REPOS`, et des dépôts par défaut (`MONITOR_CI_GITHUB_DEFAULT_REPOS`, gardés seulement si
+ * `gh` les voit). Ce qui est montré ne dépend PLUS des lots : tout run en cours, et pour chaque
+ * couple (workflow, évènement, branche) le dernier run fini des `RECENT_MS`, `FAILURE_KEEP_MS` si
+ * c'est un échec. Les branches et PR d'un lot (journal de chaîne, `etapes.txt`) ne servent plus
+ * qu'au rattachement : sans lot reconnu, un run va sous le nœud « CI GitHub · <dépôt> ».
  *
  * Les fonctions d'analyse (`parseGhRuns`, `parseGhJobs`, `ghJobState`, `pickRuns`, `ghRunView`,
  * `ghJobView`, `ghFailure`, `nextDelay`) sont pures : `scripts/verif-ci-github.mts` les exerce,
@@ -61,6 +65,8 @@ export type GhRun = {
 
 export type GhTargets = {
   repos: string[];
+  /** dépôts essayés en plus, ignorés en silence si `gh` ne les voit pas (404/403) */
+  optional?: string[];
   /** branches suivies (celles d'un lot) */
   branches: { repo: string; branch: string }[];
   /** PR suivies (étape CI d'un lot) */
@@ -74,6 +80,13 @@ export type CiGithubSnap = {
   /** dernier passage réussi */
   fetchedAt: number | null;
   runs: GhRun[];
+  /**
+   * runs lus au dernier passage, avant tri, sans jobs : la vérité de référence du contrôle de
+   * cohérence (`coherence.ts`), qui vérifie que chaque run en cours ou échoué récent a son nœud
+   */
+  fetched: GhRun[];
+  /** dépôts lus avec succès au dernier passage (un nœud « CI GitHub · <dépôt> » chacun) */
+  repos: string[];
   /** cause courte du dernier échec (`quota`, `délai`, `gh absent`, …) */
   error: string | null;
 };
@@ -179,56 +192,97 @@ export function parseGhJobs(raw: unknown): GhJob[] {
 
 // ------------------------------------------------------------------ choix des runs montrés
 
-/** Run d'une branche ou d'une PR suivie : montré terminé pendant ce temps (vue « inactifs »). */
-export const TARGET_RECENT_MS = 12 * 3_600_000;
-/** Run d'une autre branche : montré terminé pendant ce temps. */
-export const OTHER_RECENT_MS = 30 * 60_000;
-/** Runs gardés par dépôt (ceux dont on lit les jobs). */
-export const RUNS_PER_REPO = 6;
+/** Dernier run fini de chaque couple (workflow, évènement, branche) : montré pendant ce temps. */
+export const RECENT_MS = 48 * 3_600_000;
+/** Un échec (dernier run de son couple) reste montré ce temps-là. */
+export const FAILURE_KEEP_MS = 7 * 24 * 3_600_000;
+/** Un échec plus récent que ça reste dans la vue active (épinglé), pas seulement dans « inactifs ». */
+export const ACTIVE_FAILURE_MS = 24 * 3_600_000;
+/** Runs gardés par dépôt hors runs épinglés (en cours, échec récent), qui ne sont jamais coupés. */
+export const RUNS_PER_REPO = 12;
 
 export const runActive = (r: GhRun): boolean => r.status !== 'completed';
+export const runFailed = (r: GhRun): boolean => r.status === 'completed' && ghJobState(r.status, r.conclusion) === 'failure';
+const runAge = (r: GhRun, now: number): number => now - (r.updatedAt ?? r.createdAt ?? 0);
+/** Run à garder dans la vue active : en cours, ou échec de moins de `ACTIVE_FAILURE_MS`. */
+export const runPinned = (r: GhRun, now: number): boolean => runActive(r) || (runFailed(r) && runAge(r, now) < ACTIVE_FAILURE_MS);
+/** Couple dont un run est le dernier : un échec n'est masqué que par un run plus récent du même couple. */
+export const runCouple = (r: GhRun): string => `${r.repo}\u0000${r.workflow}\u0000${r.event}\u0000${r.branch}`;
 
-/** La branche ou une PR du run est suivie. */
+/** La branche ou une PR du run est suivie (lot) : ne sert qu'au rattachement. */
 export function runTargeted(r: GhRun, t: GhTargets): boolean {
   return t.branches.some((b) => b.repo === r.repo && b.branch === r.branch) || t.prs.some((p) => p.repo === r.repo && r.prs.includes(p.n));
 }
 
 /**
- * Runs à montrer, du plus récent au plus ancien : tous ceux qui ne sont pas finis ; pour une
- * branche ou une PR suivie, le dernier run fini de chaque workflow pendant `TARGET_RECENT_MS` ;
- * pour le reste, le dernier run fini de chaque workflow pendant `OTHER_RECENT_MS`. Un run fini
- * `skipped` (tous ses jobs sautés : PR en pause de CI pendant les phases) n'est jamais montré. Au plus
- * `RUNS_PER_REPO` par dépôt, les runs actifs d'abord.
+ * Runs à montrer, du plus récent au plus ancien, sans aucune condition de lot : tous ceux qui ne
+ * sont pas finis ; pour chaque couple (workflow, évènement, branche), le dernier run fini s'il a
+ * moins de `RECENT_MS`, ou moins de `FAILURE_KEEP_MS` si c'est un échec. Un run fini `skipped` (PR
+ * en pause de CI pendant les phases d'un lot) n'est jamais montré et ne masque rien. Un run annulé
+ * (`cancelled`, souvent par le groupe de concurrence) n'est pas un verdict : il est montré (le plus
+ * récent du couple) sans masquer le dernier succès ou échec de son couple. L'évènement
+ * fait partie du couple : `pull_request` et `workflow_dispatch` d'une même branche sont deux
+ * chaînes distinctes. Au plus `RUNS_PER_REPO` runs non épinglés par dépôt ; les runs épinglés
+ * (`runPinned`) ne sont jamais coupés.
  */
-export function pickRuns(runs: GhRun[], t: GhTargets, now: number): GhRun[] {
+export function pickRuns(runs: GhRun[], now: number): GhRun[] {
   const sorted = [...runs].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+  /** couples dont le dernier verdict (succès, échec…) est déjà pris */
   const seen = new Set<string>();
+  /** couples dont une annulation plus récente que tout verdict est déjà prise */
+  const cancelSeen = new Set<string>();
   const byRepo = new Map<string, GhRun[]>();
+  const ids = new Set<string>();
   for (const r of sorted) {
+    const idk = `${r.repo}#${r.id}`;
+    if (ids.has(idk)) continue;
     let keep = runActive(r);
-    // run fini entièrement sauté (PR en pause de CI) : rien à montrer, et il ne masque pas le dernier vrai run
-    if (!keep && r.conclusion === 'skipped') continue;
     if (!keep) {
-      const targeted = runTargeted(r, t);
-      const age = now - (r.updatedAt ?? r.createdAt ?? 0);
-      const key = `${r.repo}\u0000${r.workflow}\u0000${r.event}\u0000${r.branch}`;
-      keep = age < (targeted ? TARGET_RECENT_MS : OTHER_RECENT_MS) && !seen.has(key);
-      if (keep) seen.add(key);
+      if (r.conclusion === 'skipped') continue;
+      const key = runCouple(r);
+      if (seen.has(key)) continue;
+      if (ghJobState(r.status, r.conclusion) === 'cancelled') {
+        if (cancelSeen.has(key)) continue;
+        cancelSeen.add(key);
+      } else seen.add(key);
+      const age = runAge(r, now);
+      keep = age < RECENT_MS || (runFailed(r) && age < FAILURE_KEEP_MS);
     }
     if (!keep) continue;
+    ids.add(idk);
     const arr = byRepo.get(r.repo) ?? [];
     arr.push(r);
     byRepo.set(r.repo, arr);
   }
   const out: GhRun[] = [];
   for (const arr of byRepo.values()) {
-    const active = arr.filter(runActive);
-    out.push(...[...active, ...arr.filter((r) => !runActive(r))].slice(0, RUNS_PER_REPO));
+    out.push(...arr.filter((r) => runPinned(r, now)), ...arr.filter((r) => !runPinned(r, now)).slice(0, RUNS_PER_REPO));
   }
   return out.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
 }
 
-// ------------------------------------------------------------------ vues (graphe)
+/** `YYYY-MM-DD` (UTC) de `now - ms` : borne `created>=` des listes, stable sur la journée (cache HTTP de GitHub). */
+export const sinceDay = (now: number, ms: number): string => new Date(now - ms).toISOString().slice(0, 10);
+
+/**
+ * Chemins des listes d'un dépôt. Une seule liste `per_page=30` était noyée par les workflows
+ * planifiés (sauvegardes, sondes : plusieurs dizaines de runs en 2,5 jours sur un dépôt) : la liste
+ * principale est bornée par `created>=` (fenêtre `RECENT_MS`, à la journée) et prend 100 runs,
+ * une seconde page si GitHub en annonce plus ; les échecs plus anciens (jusqu'à `FAILURE_KEEP_MS`)
+ * ont leur propre liste `status=failure`, relue au plus toutes les `FAILURE_LIST_EVERY_MS`.
+ */
+export const runsPath = (repo: string, now: number, page = 1): string =>
+  `repos/${repo}/actions/runs?per_page=100&created=%3E%3D${sinceDay(now, RECENT_MS)}${page > 1 ? `&page=${page}` : ''}`;
+export const failuresPath = (repo: string, now: number): string =>
+  `repos/${repo}/actions/runs?per_page=50&status=failure&created=%3E%3D${sinceDay(now, FAILURE_KEEP_MS)}`;
+export const FAILURE_LIST_EVERY_MS = 10 * 60_000;
+/** Dépôt par défaut que `gh` ne voit pas : réessayé après ce délai. */
+export const OPTIONAL_RETRY_MS = 60 * 60_000;
+
+/** `total_count` d'une réponse de liste, `null` si absent. */
+export function ghTotal(raw: unknown): number | null {
+  return int(parse(raw)?.total_count);
+}
 
 const UNIT: Record<GhJobState, UnitState> = {
   queued: 'running',
@@ -347,13 +401,16 @@ export const MAX_CALLS = 16;
 /** Un instantané en échec garde ses runs ce temps-là, puis les oublie (ils mentiraient). */
 export const STALE_KEEP_MS = 10 * 60_000;
 
+/** Seuls chemins acceptés par `ghGet` : listes de runs d'un dépôt et jobs d'un run, requête sans espace ni séparateur de shell. */
+export const GH_PATH_RE = /^repos\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/actions\/runs(\/\d+\/jobs)?\?[\w=&%-]+$/;
+
 /**
  * `gh api --method GET <chemin>` : jamais de champ (`-f`) ni de méthode mutante, aucun shell,
  * pas d'invite, pas de pager. Le chemin est construit ici à partir d'identifiants validés.
  */
 export const ghGet: GhGet = (apiPath) =>
   new Promise((resolve, reject) => {
-    if (!/^repos\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/actions\/runs(\/\d+\/jobs)?\?[\w=&]+$/.test(apiPath)) {
+    if (!GH_PATH_RE.test(apiPath)) {
       reject(new Error('chemin refusé'));
       return;
     }
@@ -375,7 +432,7 @@ export const ghGet: GhGet = (apiPath) =>
 export const EMPTY_TARGETS: GhTargets = { repos: [], branches: [], prs: [] };
 
 const targetsKey = (t: GhTargets): string =>
-  JSON.stringify([[...t.repos].sort(), t.branches.map((b) => `${b.repo}:${b.branch}`).sort(), t.prs.map((p) => `${p.repo}#${p.n}`).sort()]);
+  JSON.stringify([[...t.repos].sort(), [...(t.optional ?? [])].sort(), t.branches.map((b) => `${b.repo}:${b.branch}`).sort(), t.prs.map((p) => `${p.repo}#${p.n}`).sort()]);
 
 export type CiGithub = {
   /** dernier instantané, sans attendre */
@@ -389,7 +446,7 @@ export type CiGithub = {
  * `enabled` : `MONITOR_CI_GITHUB=0` coupe tout (aucun appel, instantané `off`).
  */
 export function createCiGithub(get: GhGet = ghGet, enabled = true): CiGithub {
-  let snap: CiGithubSnap = { state: enabled ? 'idle' : 'off', fetchedAt: null, runs: [], error: null };
+  let snap: CiGithubSnap = { state: enabled ? 'idle' : 'off', fetchedAt: null, runs: [], fetched: [], repos: [], error: null };
   let started = 0;
   let delay = 0;
   let lastKey = '';
@@ -397,32 +454,66 @@ export function createCiGithub(get: GhGet = ghGet, enabled = true): CiGithub {
   /** jobs des runs finis : immuables tant que la tentative et la date de mise à jour ne changent pas */
   const jobsCache = new Map<string, GhJob[]>();
 
+  /** liste des échecs par dépôt (fenêtre `FAILURE_KEEP_MS`), relue au plus toutes les `FAILURE_LIST_EVERY_MS` */
+  const failCache = new Map<string, { at: number; runs: GhRun[] }>();
+  /** dépôt facultatif (par défaut) que `gh` ne voit pas → date jusqu'à laquelle on ne le réessaie pas */
+  const unseen = new Map<string, number>();
+
   const pass = async (t: GhTargets, now: number): Promise<{ snap: CiGithubSnap; quota: boolean }> => {
     // objet plutôt que variable : TypeScript ne suit pas l'affectation faite dans la fermeture
     const acc: { calls: number; failure: { error: string; quota: boolean } | null } = { calls: 0, failure: null };
-    const call = async (p: string): Promise<string | null> => {
+    const optional = new Set((t.optional ?? []).filter((r) => isRepo(r) && !t.repos.includes(r)));
+    const call = async (p: string, repo?: string): Promise<string | null> => {
       if (acc.calls >= MAX_CALLS || acc.failure?.quota) return null;
       acc.calls++;
       try {
         return await get(p);
       } catch (e) {
-        acc.failure ??= ghFailure(e);
+        const f = ghFailure(e);
+        // dépôt par défaut invisible pour ce `gh` : ni échec ni indicateur, réessayé plus tard
+        if (repo && optional.has(repo) && /40[34]/.test(f.error)) {
+          unseen.set(repo, now + OPTIONAL_RETRY_MS);
+          return null;
+        }
+        acc.failure ??= f;
         return null;
       }
     };
-    const repos = [...new Set(t.repos.filter(isRepo))].slice(0, 6);
-    const lists = await Promise.all(repos.map((r) => call(`repos/${r}/actions/runs?per_page=30`)));
+    const repos = [...new Set([...t.repos.filter(isRepo), ...[...optional].filter((r) => (unseen.get(r) ?? 0) <= now)])].slice(0, 6);
+    const lists = await Promise.all(repos.map((r) => call(runsPath(r, now), r)));
     const fresh: GhRun[] = [];
     const failedRepos = new Set<string>();
-    repos.forEach((r, i) => {
-      if (lists[i] === null) failedRepos.add(r);
-      else fresh.push(...parseGhRuns(r, lists[i]));
-    });
+    const okRepos: string[] = [];
+    for (const [i, r] of repos.entries()) {
+      if (lists[i] === null) {
+        if (!unseen.has(r) || (unseen.get(r) ?? 0) <= now) failedRepos.add(r);
+        continue;
+      }
+      unseen.delete(r);
+      okRepos.push(r);
+      fresh.push(...parseGhRuns(r, lists[i]));
+      // fenêtre plus chargée qu'une page : la suivante, si le budget le permet
+      if ((ghTotal(lists[i]) ?? 0) > 100) {
+        const more = await call(runsPath(r, now, 2), r);
+        if (more !== null) fresh.push(...parseGhRuns(r, more));
+      }
+      const fc = failCache.get(r);
+      if (!fc || now - fc.at >= FAILURE_LIST_EVERY_MS) {
+        const raw = await call(failuresPath(r, now), r);
+        if (raw !== null) failCache.set(r, { at: now, runs: parseGhRuns(r, raw) });
+      }
+      // échecs plus anciens que la liste principale ; un run présent dans les deux garde sa version fraîche
+      const freshIds = new Set(fresh.map((x) => x.id));
+      for (const x of failCache.get(r)?.runs ?? []) if (!freshIds.has(x.id)) fresh.push({ ...x, jobs: null });
+    }
     // dépôt en échec : ses runs précédents restent, s'ils sont récents
     const keepOld = snap.fetchedAt !== null && now - snap.fetchedAt < STALE_KEEP_MS;
     const old = keepOld ? snap.runs.filter((r) => failedRepos.has(r.repo)) : [];
-    const picked = pickRuns(fresh, t, now);
-    for (const r of picked) {
+    const oldFetched = keepOld ? snap.fetched.filter((r) => failedRepos.has(r.repo)) : [];
+    const picked = pickRuns(fresh, now);
+    // jobs à lire d'abord pour les runs épinglés (en cours, échec récent), puis du plus récent au plus ancien
+    const order = [...picked].sort((a, b) => Number(runPinned(b, now)) - Number(runPinned(a, now)));
+    for (const r of order) {
       const key = `${r.repo}:${r.id}:${r.attempt}:${r.updatedAt}`;
       const hit = jobsCache.get(key);
       if (hit) {
@@ -431,7 +522,8 @@ export function createCiGithub(get: GhGet = ghGet, enabled = true): CiGithub {
       }
       const raw = await call(`repos/${r.repo}/actions/runs/${r.id}/jobs?per_page=100`);
       if (raw === null) {
-        // jobs illisibles : ceux du passage précédent pour ce run, à défaut rien
+        // jobs illisibles (budget, échec) : ceux du passage précédent pour ce run, à défaut rien ;
+        // le nœud du run existe de toute façon
         r.jobs = snap.runs.find((x) => x.repo === r.repo && x.id === r.id)?.jobs ?? null;
         continue;
       }
@@ -440,12 +532,24 @@ export function createCiGithub(get: GhGet = ghGet, enabled = true): CiGithub {
     }
     if (jobsCache.size > 200) for (const k of [...jobsCache.keys()].slice(0, jobsCache.size - 200)) jobsCache.delete(k);
     const runs = [...picked, ...old];
+    const fetched = [...fresh.map((r) => ({ ...r, jobs: null })), ...oldFetched];
+    const seenRepos = [...okRepos, ...(keepOld ? snap.repos.filter((r) => failedRepos.has(r)) : [])];
     const failure = acc.failure;
-    if (failure && fresh.length === 0 && repos.length > 0) {
-      return { snap: { state: 'unavailable', fetchedAt: snap.fetchedAt, runs: keepOld ? snap.runs : [], error: failure.error }, quota: failure.quota };
+    if (failure && fresh.length === 0 && failedRepos.size > 0) {
+      return {
+        snap: {
+          state: 'unavailable',
+          fetchedAt: snap.fetchedAt,
+          runs: keepOld ? snap.runs : [],
+          fetched: keepOld ? snap.fetched : [],
+          repos: keepOld ? snap.repos : [],
+          error: failure.error,
+        },
+        quota: failure.quota,
+      };
     }
     return {
-      snap: { state: failure ? 'unavailable' : 'ok', fetchedAt: failure ? snap.fetchedAt : now, runs, error: failure?.error ?? null },
+      snap: { state: failure ? 'unavailable' : 'ok', fetchedAt: failure ? snap.fetchedAt : now, runs, fetched, repos: seenRepos, error: failure?.error ?? null },
       quota: failure?.quota ?? false,
     };
   };
@@ -459,8 +563,8 @@ export function createCiGithub(get: GhGet = ghGet, enabled = true): CiGithub {
       const changed = key !== lastKey && snap.state !== 'unavailable';
       const wait = changed ? MIN_DELAY_MS : Math.max(MIN_DELAY_MS, delay);
       if (started && now - started < wait) return Promise.resolve();
-      if (!t.repos.some(isRepo)) {
-        snap = { state: 'idle', fetchedAt: snap.fetchedAt, runs: [], error: null };
+      if (!t.repos.some(isRepo) && !(t.optional ?? []).some(isRepo)) {
+        snap = { state: 'idle', fetchedAt: snap.fetchedAt, runs: [], fetched: [], repos: [], error: null };
         return Promise.resolve();
       }
       started = now;
@@ -486,6 +590,21 @@ export function createCiGithub(get: GhGet = ghGet, enabled = true): CiGithub {
 const shared = globalThis as typeof globalThis & { monitorCiGithub?: CiGithub };
 export function ciGithub(): CiGithub {
   return (shared.monitorCiGithub ??= createCiGithub(ghGet, process.env.MONITOR_CI_GITHUB !== '0'));
+}
+
+/**
+ * Dépôts essayés par défaut, gardés seulement si `gh` les voit (404/403 : ignorés en silence,
+ * réessayés après `OPTIONAL_RETRY_MS`). Aucun dans le code : la liste vient de
+ * `MONITOR_CI_GITHUB_DEFAULT_REPOS` (`owner/a,owner/b` ; vide ou absente : aucun).
+ */
+export const DEFAULT_REPOS: readonly string[] = [];
+export function defaultRepos(): string[] {
+  const env = process.env.MONITOR_CI_GITHUB_DEFAULT_REPOS;
+  if (env === undefined) return [...DEFAULT_REPOS];
+  return env
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(isRepo);
 }
 
 /** Dépôts supplémentaires à suivre (`MONITOR_CI_GITHUB_REPOS=owner/a,owner/b`). */

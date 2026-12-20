@@ -4,7 +4,7 @@ import os from 'node:os';
 import { getPlanUsage } from './anthropic-usage';
 import { getModelUsage, scanModelUsage } from './model-usage';
 import { childIndex, descendants, getHostCpuPct, readCpuTempC, readMemInfo, scanProcs, unitOfPid, type RawProc } from './procs';
-import { collectSystemdJobs, infraMainPids, jobCommand, type SystemdJob } from './systemd-jobs';
+import { collectSystemdJobs, infraMainPids, jobCommand, type SystemdJob, collectWorkUnits } from './systemd-jobs';
 import { agentForPath, agentForText, withWorkspaces } from './workspaces';
 import {
   OC_HOME,
@@ -1203,6 +1203,7 @@ export function collectAll(opts: { window?: number } = {}): { snapshot: Snapshot
     browserPids,
     runtimes: graphRuntimes,
     looseByAgent: agentLoosePids,
+    workUnits: collectWorkUnits(now),
   });
   return { snapshot: REDACT ? redactSnapshot(snapshot) : snapshot, graph };
 }

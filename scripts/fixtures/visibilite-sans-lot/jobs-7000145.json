@@ -1,0 +1,5 @@
+{"total_count": 3, "jobs": [
+  {"id": 8000044, "name": "generate", "status": "completed", "conclusion": "success", "runner_name": "runner-b", "started_at": "2026-06-15T07:09:34Z", "completed_at": "2026-06-15T07:24:50Z", "html_url": "https://github.com/acme/app-front/actions/runs/7000145/job/8000044"},
+  {"id": 8000045, "name": "publish (region-a)", "status": "completed", "conclusion": "success", "runner_name": "runner-b", "started_at": "2026-06-15T07:24:52Z", "completed_at": "2026-06-15T07:25:02Z", "html_url": "https://github.com/acme/app-front/actions/runs/7000145/job/8000045"},
+  {"id": 8000046, "name": "publish (region-b)", "status": "completed", "conclusion": "failure", "runner_name": "runner-b", "started_at": "2026-06-15T07:25:04Z", "completed_at": "2026-06-15T07:30:05Z", "html_url": "https://github.com/acme/app-front/actions/runs/7000145/job/8000046"}
+]}

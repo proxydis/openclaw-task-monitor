@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   createCiGithub,
   ghFailure,
@@ -13,10 +16,19 @@ import {
   ERROR_DELAY_MS,
   IDLE_DELAY_MS,
   MIN_DELAY_MS,
-  OTHER_RECENT_MS,
+  ACTIVE_FAILURE_MS,
+  DEFAULT_REPOS,
+  defaultRepos,
+  FAILURE_KEEP_MS,
+  FAILURE_LIST_EVERY_MS,
+  GH_PATH_RE,
+  MAX_CALLS,
   QUOTA_DELAY_MS,
+  RECENT_MS,
   RUNS_PER_REPO,
-  TARGET_RECENT_MS,
+  failuresPath,
+  runPinned,
+  runsPath,
   type GhRun,
   type GhTargets,
 } from '../lib/ci-github.ts';
@@ -173,46 +185,85 @@ await check('ghRunView : en file, sans jobs lus, vert, rouge', () => {
 
 const targets: GhTargets = { repos: [REPO], branches: [{ repo: REPO, branch: 'feat/lot-demo' }], prs: [{ repo: REPO, n: 101 }] };
 
-await check('pickRuns : actifs, dernier fini par workflow d\'une branche suivie, autres récents seulement', () => {
-  const picked = pickRuns(runs, targets, NOW);
+await check('pickRuns : sans aucune cible de lot — actifs, dernier fini de chaque couple (workflow, évènement, branche)', () => {
+  const picked = pickRuns(runs, NOW);
+  // 900000001 (échec) est masqué par 900000002, succès plus récent du même couple
   assert.deepEqual(picked.map((r) => r.id), [900000004, 900000003, 900000002]);
-  // la planification de main n'est plus montrée après OTHER_RECENT_MS
-  const later = pickRuns(runs, targets, Date.parse('2026-06-14T10:40:00Z') + OTHER_RECENT_MS + 1);
-  assert.ok(!later.some((r) => r.id === 900000003));
+  // la planification de main reste après 30 min (ancienne règle « autre branche ») : 47 h plus tard encore
+  const later = pickRuns(runs, Date.parse('2026-06-14T10:40:00Z') + 47 * 3_600_000);
+  assert.ok(later.some((r) => r.id === 900000003));
   assert.ok(later.some((r) => r.id === 900000002));
-  // sans cible : seulement l'actif (et rien de vieux)
-  const none = pickRuns(runs, { repos: [REPO], branches: [], prs: [] }, NOW + OTHER_RECENT_MS);
-  assert.deepEqual(none.map((r) => r.id), [900000004]);
-  // une PR suivie suffit, même sans branche
-  const byPr = pickRuns(runs, { repos: [REPO], branches: [], prs: [{ repo: REPO, n: 101 }] }, NOW + OTHER_RECENT_MS);
-  assert.ok(byPr.some((r) => r.id === 900000002));
-  // fenêtre des cibles
-  const old = pickRuns(runs, targets, Date.parse('2026-06-14T09:50:00Z') + TARGET_RECENT_MS + 1);
+  // succès au-delà de RECENT_MS : plus montré ; échec : gardé jusqu'à FAILURE_KEEP_MS
+  const t49 = Date.parse('2026-06-14T09:50:00Z') + RECENT_MS + 1;
+  const old = pickRuns(runs, t49);
   assert.ok(!old.some((r) => r.id === 900000002));
+  assert.ok(old.some((r) => r.id === 900000003));
+  assert.ok(!pickRuns(runs, Date.parse('2026-06-14T10:40:00Z') + FAILURE_KEEP_MS + 1).some((r) => r.id === 900000003));
+});
+
+await check('pickRuns : un échec n\'est jamais masqué par le succès d\'une autre branche', () => {
+  const red: GhRun = { ...runs[2], id: 7001, branch: 'feat/a', status: 'completed', conclusion: 'failure', createdAt: NOW - 3_600_000, updatedAt: NOW - 3_500_000 };
+  const green: GhRun = { ...red, id: 7002, branch: 'feat/b', conclusion: 'success', createdAt: NOW - 60_000, updatedAt: NOW - 30_000 };
+  const p = pickRuns([green, red], NOW);
+  assert.deepEqual(p.map((r) => r.id).sort(), [7001, 7002]);
+  // même branche : le succès plus récent résout l'échec
+  assert.deepEqual(pickRuns([{ ...green, branch: 'feat/a' }, red], NOW).map((r) => r.id), [7002]);
+  // même branche, autre évènement (dispatch manuel) : deux chaînes distinctes
+  assert.equal(pickRuns([{ ...green, branch: 'feat/a', event: 'workflow_dispatch' }, red], NOW).length, 2);
 });
 
 await check('pickRuns : un run fini « skipped » n\'est pas montré et ne masque pas le dernier vrai run', () => {
   const skipped: GhRun = { ...runs[2], id: 900000005, status: 'completed', conclusion: 'skipped', createdAt: NOW - 60_000, updatedAt: NOW - 60_000 };
-  const p = pickRuns([skipped, ...runs], targets, NOW);
+  const p = pickRuns([skipped, ...runs], NOW);
   assert.ok(!p.some((r) => r.id === 900000005));
   assert.ok(p.some((r) => r.id === 900000002));
   // actif : montré même si GitHub finira par le sauter
-  assert.ok(pickRuns([{ ...skipped, status: 'queued', conclusion: null }], targets, NOW).length === 1);
+  assert.ok(pickRuns([{ ...skipped, status: 'queued', conclusion: null }], NOW).length === 1);
 });
 
-await check('pickRuns : plafond par dépôt, les actifs d\'abord', () => {
-  const many: GhRun[] = Array.from({ length: 12 }, (_, i) => ({
+await check('pickRuns : une annulation est montrée sans masquer le dernier verdict ; un échec n\'est jamais caché par une annulation', () => {
+  const green: GhRun = { ...runs[2], id: 7101, branch: 'feat/x', conclusion: 'success', createdAt: NOW - 5 * 3_600_000, updatedAt: NOW - 4 * 3_600_000 };
+  const cancel: GhRun = { ...green, id: 7102, conclusion: 'cancelled', createdAt: NOW - 600_000, updatedAt: NOW - 500_000 };
+  const oldCancel: GhRun = { ...green, id: 7100, conclusion: 'cancelled', createdAt: NOW - 6 * 3_600_000, updatedAt: NOW - 6 * 3_600_000 };
+  assert.deepEqual(pickRuns([cancel, green, oldCancel], NOW).map((r) => r.id), [7102, 7101]);
+  const red = { ...green, conclusion: 'failure' };
+  const p = pickRuns([cancel, red], NOW);
+  assert.deepEqual(p.map((r) => r.id), [7102, 7101]);
+  assert.ok(runPinned(p[1], NOW));
+});
+
+await check('runPinned : en cours, ou échec de moins de 24 h (vue active)', () => {
+  assert.ok(runPinned(runs[0], NOW));
+  assert.ok(runPinned(runs[1], NOW));
+  assert.ok(!runPinned(runs[2], NOW));
+  assert.ok(!runPinned(runs[1], Date.parse('2026-06-14T10:40:00Z') + ACTIVE_FAILURE_MS + 1));
+});
+
+await check('pickRuns : plafond par dépôt hors runs épinglés, qui ne sont jamais coupés', () => {
+  const many: GhRun[] = Array.from({ length: RUNS_PER_REPO + 8 }, (_, i) => ({
     ...runs[0],
     id: 1000 + i,
     workflow: `wf-${i}`,
     status: i < 2 ? 'queued' : 'completed',
-    conclusion: i < 2 ? null : 'success',
-    createdAt: NOW - (12 - i) * 60_000,
-    updatedAt: NOW - (12 - i) * 60_000,
+    conclusion: i < 2 ? null : i < 4 ? 'failure' : 'success',
+    createdAt: NOW - (40 - i) * 60_000,
+    updatedAt: NOW - (40 - i) * 60_000,
   }));
-  const p = pickRuns(many, targets, NOW);
-  assert.equal(p.length, RUNS_PER_REPO);
-  assert.ok(p.some((r) => r.id === 1000) && p.some((r) => r.id === 1001));
+  const p = pickRuns(many, NOW);
+  // 2 actifs + 2 échecs récents (épinglés) + RUNS_PER_REPO autres
+  assert.equal(p.length, 4 + RUNS_PER_REPO);
+  for (const id of [1000, 1001, 1002, 1003]) assert.ok(p.some((r) => r.id === id), String(id));
+});
+
+await check('chemins : liste bornée par created>=, échecs à part, acceptés par la garde de ghGet', () => {
+  const now = Date.parse('2026-06-15T09:19:00Z');
+  assert.equal(runsPath('owner/a', now), 'repos/owner/a/actions/runs?per_page=100&created=%3E%3D2026-06-13');
+  assert.equal(runsPath('owner/a', now, 2), 'repos/owner/a/actions/runs?per_page=100&created=%3E%3D2026-06-13&page=2');
+  assert.equal(failuresPath('owner/a', now), 'repos/owner/a/actions/runs?per_page=50&status=failure&created=%3E%3D2026-06-08');
+  for (const p of [runsPath('owner/a', now), runsPath('owner/a', now, 2), failuresPath('owner/a', now), 'repos/owner/a/actions/runs/123/jobs?per_page=100']) {
+    assert.ok(GH_PATH_RE.test(p), p);
+  }
+  for (const bad of ['repos/owner/a/actions/runs?x=1;rm', 'repos/owner/a/pulls?per_page=1', 'repos/owner/a/actions/runs?a=b c', '/user']) assert.ok(!GH_PATH_RE.test(bad), bad);
 });
 
 await check('ghFailure : causes courtes, quota repéré', () => {
@@ -226,7 +277,7 @@ await check('ghFailure : causes courtes, quota repéré', () => {
 });
 
 await check('nextDelay : 30 s au moins, plus lent au repos, après un échec, au quota', () => {
-  const active = { state: 'ok' as const, fetchedAt: NOW, runs: [runs[0]], error: null };
+  const active = { state: 'ok' as const, fetchedAt: NOW, runs: [runs[0]], fetched: [], repos: [], error: null };
   assert.equal(nextDelay(active, false), MIN_DELAY_MS);
   assert.ok(MIN_DELAY_MS >= 30_000);
   assert.equal(nextDelay({ ...active, runs: [runs[2]] }, false), IDLE_DELAY_MS);
@@ -245,7 +296,7 @@ await check('cache : lecture seule (GET de listes et de jobs), jobs d\'un run fi
   const ci = createCiGithub(async (p) => {
     calls.push(p);
     if (p.includes('/jobs')) return jobsJson;
-    return runsJson;
+    return p.includes('status=failure') ? JSON.stringify({ total_count: 0, workflow_runs: [] }) : runsJson;
   });
   assert.equal(ci.snapshot().state, 'idle');
   await ci.want(targets, NOW);
@@ -254,15 +305,59 @@ await check('cache : lecture seule (GET de listes et de jobs), jobs d\'un run fi
   assert.equal(s1.fetchedAt, NOW);
   assert.deepEqual(s1.runs.map((r) => r.id), [900000004, 900000003, 900000002]);
   assert.ok(s1.runs.every((r) => r.jobs && r.jobs.length === 6));
-  assert.equal(calls.length, 4);
+  // la vérité de référence du contrôle de cohérence : tous les runs lus, sans tri ni jobs
+  assert.equal(s1.fetched.length, 4);
+  assert.ok(s1.fetched.every((r) => r.jobs === null));
+  assert.deepEqual(s1.repos, [REPO]);
+  // liste + échecs + jobs des 3 runs montrés
+  assert.equal(calls.length, 5);
   assert.ok(calls.every((c) => /^repos\/owner\/app-back\/actions\/runs(\/\d+\/jobs)?\?/.test(c)));
+  assert.ok(calls.every((c) => GH_PATH_RE.test(c)));
   // trop tôt : aucun appel
   await ci.want(targets, NOW + MIN_DELAY_MS - 1);
-  assert.equal(calls.length, 4);
-  // après la cadence : la liste et le seul run actif sont relus, les runs finis viennent du cache
+  assert.equal(calls.length, 5);
+  // après la cadence : la liste et le seul run actif sont relus, les runs finis viennent du cache, la
+  // liste des échecs n'est relue qu'après FAILURE_LIST_EVERY_MS
   await ci.want(targets, NOW + MIN_DELAY_MS);
-  assert.equal(calls.length, 6);
-  assert.ok(calls.slice(4).some((c) => c.includes('/900000004/jobs')));
+  assert.equal(calls.length, 7);
+  assert.ok(calls.slice(5).some((c) => c.includes('/900000004/jobs')));
+  assert.ok(!calls.slice(5).some((c) => c.includes('status=failure')));
+  await ci.want(targets, NOW + FAILURE_LIST_EVERY_MS);
+  assert.ok(calls.slice(7).some((c) => c.includes('status=failure')));
+});
+
+await check('cache : dépôt par défaut que gh ne voit pas (404) → ignoré en silence, pas d\'indicateur', async () => {
+  const calls: string[] = [];
+  const ci = createCiGithub(async (p) => {
+    calls.push(p);
+    if (p.startsWith('repos/owner/absent/')) throw Object.assign(new Error('x'), { stderr: 'gh: Not Found (HTTP 404)' });
+    if (p.includes('/jobs')) return jobsJson;
+    return p.includes('status=failure') ? '{"workflow_runs":[]}' : runsJson;
+  });
+  await ci.want({ repos: [], optional: ['owner/absent', REPO], branches: [], prs: [] }, NOW);
+  const s = ci.snapshot();
+  assert.equal(s.state, 'ok');
+  assert.equal(s.error, null);
+  assert.deepEqual(s.repos, [REPO]);
+  assert.equal(s.runs.length, 3);
+  // réessayé seulement après OPTIONAL_RETRY_MS
+  const n = calls.filter((c) => c.startsWith('repos/owner/absent/')).length;
+  await ci.want({ repos: [], optional: ['owner/absent', REPO], branches: [], prs: [] }, NOW + IDLE_DELAY_MS + 1);
+  assert.equal(calls.filter((c) => c.startsWith('repos/owner/absent/')).length, n);
+  // aucun dépôt par défaut dans le code : la liste vient de MONITOR_CI_GITHUB_DEFAULT_REPOS
+  assert.deepEqual(DEFAULT_REPOS, []);
+  const saved = process.env.MONITOR_CI_GITHUB_DEFAULT_REPOS;
+  try {
+    delete process.env.MONITOR_CI_GITHUB_DEFAULT_REPOS;
+    assert.deepEqual(defaultRepos(), []);
+    process.env.MONITOR_CI_GITHUB_DEFAULT_REPOS = 'acme/app-back, acme/app-front,pas-un-depot';
+    assert.deepEqual(defaultRepos(), ['acme/app-back', 'acme/app-front']);
+    process.env.MONITOR_CI_GITHUB_DEFAULT_REPOS = '';
+    assert.deepEqual(defaultRepos(), []);
+  } finally {
+    if (saved === undefined) delete process.env.MONITOR_CI_GITHUB_DEFAULT_REPOS;
+    else process.env.MONITOR_CI_GITHUB_DEFAULT_REPOS = saved;
+  }
 });
 
 await check('cache : gh en échec → « indisponible », sans lever, runs récents gardés puis oubliés', async () => {
@@ -341,7 +436,58 @@ await check('cache : un passage en cours n\'en lance pas un second', async () =>
   release();
   await a;
   assert.equal(ci.snapshot().state, 'ok');
-  assert.equal(n, 4);
+  assert.equal(n, 5);
+});
+
+// ------------------------------------------------------------------ scénario « CI sans lot » (fixtures)
+// Réponses de l'API fictives, figées (champs utiles seulement) : aucun process run-lot.sh, donc aucune
+// branche ni PR « suivie ». Avant le correctif, tout run fini expirait en 30 min et la vue active
+// n'avait aucun nœud ci:gh.
+const FIX = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'visibilite-sans-lot');
+const fix = (f: string): string | null => (fs.existsSync(path.join(FIX, f)) ? fs.readFileSync(path.join(FIX, f), 'utf8') : null);
+const SCEN_NOW = Date.parse('2026-06-15T09:19:00Z');
+const SCEN_REPOS = ['acme/app-back', 'acme/app-front', 'acme/app-mobile'];
+const fixtureGh = async (p: string): Promise<string> => {
+  const m = p.match(/^repos\/acme\/app-(back|front|mobile)\/actions\/runs(?:\/(\d+)\/jobs)?\?(.*)$/);
+  if (!m) throw Object.assign(new Error('x'), { stderr: 'gh: Not Found (HTTP 404)' });
+  if (m[2]) return fix(`jobs-${m[2]}.json`) ?? '{"total_count":0,"jobs":[]}';
+  if (/page=2/.test(m[3])) return '{"total_count":0,"workflow_runs":[]}';
+  return fix(`${/status=failure/.test(m[3]) ? 'failures' : 'runs'}-${m[1]}.json`)!;
+};
+const SCEN_TARGETS: GhTargets = { repos: [], optional: SCEN_REPOS, branches: [], prs: [] };
+
+await check('scénario sans lot : les runs récents sont montrés (dont l\'échec « Tiles publish » épinglé)', async () => {
+  const calls: string[] = [];
+  const ci = createCiGithub(async (p) => {
+    calls.push(p);
+    return fixtureGh(p);
+  });
+  await ci.want(SCEN_TARGETS, SCEN_NOW);
+  const s = ci.snapshot();
+  assert.equal(s.state, 'ok');
+  assert.deepEqual([...s.repos].sort(), SCEN_REPOS);
+  assert.ok(calls.length <= MAX_CALLS, `${calls.length} appels`);
+  const id = (repo: string, n: number) => s.runs.find((r) => r.repo === `acme/app-${repo}` && r.id === n);
+  // app-back : Back CI succès la veille à 19:59 (dispatch) et 19:11 (PR), Nightly backup à 08:07
+  assert.ok(id('back', 7000130), 'Back CI 19:59');
+  assert.ok(id('back', 7000128), 'Back CI 19:11');
+  assert.ok(id('back', 7000146), 'Nightly backup 08:07');
+  // app-front : Tiles publish ÉCHEC à 07:09, Front CI succès à 05:00
+  const pm = id('front', 7000145);
+  assert.ok(pm, 'Tiles publish 07:09');
+  assert.equal(pm!.conclusion, 'failure');
+  assert.ok(runPinned(pm!, SCEN_NOW), 'échec < 24 h épinglé');
+  assert.ok(id('front', 7000142), 'Front CI 05:00');
+  // app-mobile : succès à 02:43 UTC
+  assert.ok(id('mobile', 7000138), 'Mobile CI 02:43');
+  // aucun run sauté ; les workflows planifiés ne noient pas la CI : un run par couple
+  assert.ok(!s.runs.some((r) => r.conclusion === 'skipped'));
+  const couples = new Set(s.runs.map((r) => `${r.repo}|${r.workflow}|${r.event}|${r.branch}`));
+  assert.equal(couples.size, s.runs.length);
+  // les jobs des runs épinglés sont lus en premier : l'échec Tiles publish a ses jobs, dont le rouge
+  assert.ok(pm!.jobs && pm!.jobs.some((j) => j.state === 'failure'));
+  // per_page=30 sans borne aurait vu 30 runs d'app-front, dont 20 sautés : la liste bornée en voit 67
+  assert.equal(s.fetched.filter((r) => r.repo === 'acme/app-front' && r.createdAt! >= Date.parse('2026-06-13')).length, 67);
 });
 
 console.log(`\n${ok} vérifications passées`);

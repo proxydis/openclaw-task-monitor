@@ -71,6 +71,23 @@
 .gv-chip.e { border-color: rgba(248, 113, 113, .5); color: var(--err); }
 /* indicateur discret : la CI GitHub n'a pas pu être lue, le reste du graphe est à jour */
 .gv-chip.w { border-style: dashed; opacity: .75; }
+/* contrôle de visibilité : puce verte discrète quand tout ce qui tourne est affiché */
+.gv-chip.ok { border-color: rgba(74, 222, 128, .3); opacity: .8; pointer-events: auto; }
+.gv-chip.ok .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #4ade80; margin-right: 3px; vertical-align: 0; }
+/* écart : bandeau rouge explicite et persistant, liste dépliable des éléments non affichés */
+.gv-coh {
+  position: absolute; z-index: 4; left: 12px; right: 52px; top: 44px;
+  background: rgba(60, 10, 14, .92); border: 1px solid rgba(248, 113, 113, .75); border-radius: 10px;
+  color: #fecaca; font-family: var(--mono); font-size: 12px; padding: 7px 12px;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, .45); max-height: 45%; overflow: auto;
+}
+.gv-coh summary { cursor: pointer; font-weight: 650; color: #fca5a5; }
+.gv-coh p { margin: 6px 0; color: #fecaca; opacity: .85; }
+.gv-coh ul { margin: 4px 0 2px; padding-left: 18px; }
+.gv-coh li { margin: 2px 0; }
+.gv-coh .k { color: #fca5a5; }
+.gv-coh .p { opacity: .7; }
+.gv-coh code { color: #fff; word-break: break-all; }
 
 /* ---- indicateurs système compacts : sur la ligne des pastilles, en haut à droite du plein écran ---- */
 .gv-sysbar {
