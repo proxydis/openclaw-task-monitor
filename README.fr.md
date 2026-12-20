@@ -122,8 +122,12 @@ Tout se règle par variables d'environnement.
 | `OPENCLAW_HOME` | `~/.openclaw` | racine de l'installation supervisée |
 | `MONITOR_REDACT` | — | `1` masque tout contenu métier (voir ci-dessous) |
 | `MONITOR_PLAN_USAGE` | — | `0` désactive la carte des limites de forfait (aucun appel réseau) et son onglet *Par modèle* (aucune lecture des transcripts) |
+| `CODEX_HOME` | `~/.codex` | dossier du CLI Codex : lecture seule de la session ChatGPT pour les limites 5 h et semaine (repli sur OpenClaw si absente ou expirée). Actualisation toutes les 5 min, désactivée par `MONITOR_PLAN_USAGE=0` |
 | `MONITOR_PLAN_TTL_MS` | `600000` | période d'interrogation du relevé d'usage ; l'API n'accorde qu'environ un appel toutes les 5 min, descendre plus bas fait limiter le compte |
 | `MONITOR_CI_STATE_DIR` | `~/ci-runner/etat` | fichiers d'état tenus par les hooks des runners de la CI locale (`<runner>.json`, `historique.jsonl`), voir *Jobs CI du mini PC* |
+| `MONITOR_CI_GITHUB` | — | `0` coupe la lecture de la CI GitHub (aucun appel `gh`), voir *CI GitHub* |
+| `MONITOR_CI_GITHUB_REPOS` | — | dépôts GitHub suivis en plus (`owner/a,owner/b`) |
+| `MONITOR_CI_GITHUB_DEFAULT_REPOS` | *(vide)* | dépôts essayés par défaut, séparés par des virgules (ex. `acme/app-back,acme/app-front`), gardés seulement si `gh` les voit (404/403 ignorés en silence, réessai après 1 h) ; vide : aucun |
 | `MONITOR_CI_UNIT_RE` | `^gh-runner-[\w.-]+\.service$` | unités systemd `--user` traitées comme des runners GitHub Actions auto-hébergés |
 | `MONITOR_TRELLO_BOARD` | — | identifiant court du tableau Trello de l'onglet *Travail* ; vide : pas de Trello |
 | `CYCLE_LOT_CYCLES_DIR` | `~/agentic-dev/cycles` | états des cycles de lot (`<version>/etat.json`) et pouls du relais (`.veille.json`) écrits par `cycle-lot` ([agentic-dev](https://github.com/proxydis/agentic-dev)) |
@@ -200,7 +204,7 @@ Quand les runners GitHub Actions d'un lot tournent sur la machine (unités utili
   `sleep` qui tient le créneau) est compté dans le nœud de la PR ; le socle du runner reste dans
   le nœud du runner.
 - **Liens GitHub cliquables** (job, run, PR, vérifications de la PR) : ils s'ouvrent depuis
-  n'importe quel poste du réseau, le monitor n'appelle jamais GitHub.
+  n'importe quel poste du réseau ; cette partie locale n'appelle jamais GitHub.
 
 Sources : le journal de chaîne du lot (lignes `CI : …` de `ci_fin`), les fichiers d'état des
 hooks du runner (`MONITOR_CI_STATE_DIR`), le `.runner` du répertoire d'installation, et le
@@ -208,6 +212,113 @@ cgroup de l'unité sous `/sys/fs/cgroup/user.slice/user-<uid>.slice/user@<uid>.s
 Une fiche « en attente » ou « en cours » alors que le runner n'a plus de process `Runner.Worker`
 est affichée comme un job interrompu. `node scripts/verif-ci-local.mts` vérifie l'analyse hors
 serveur.
+
+### CI GitHub (jobs exécutés sur d'autres machines)
+
+Les jobs qui tournent sur d'autres machines, ou sur des runners locaux sans hook d'état, sont
+invisibles pour la CI locale. La vue
+Graph lit donc aussi les runs GitHub Actions des dépôts suivis, **en lecture seule** par le `gh`
+déjà authentifié de la machine (`gh api --method GET`, aucun jeton lu ni stocké par le monitor) :
+
+- **Un nœud par run** (« CI GitHub · back · Back CI/CD · #331 ») : sous la PR de l'étape CI du
+  lot, sinon sous le lot de sa branche, sinon sous le nœud stable **« CI GitHub · <dépôt> »** de la
+  gateway ; en cours (« tests-1 @ runner-a · 3/7 jobs finis »), en file, vert ou rouge (jobs
+  rouges), avec liens run / PR / vérifications. Le rattachement ne conditionne jamais l'existence
+  du nœud.
+- **Un nœud par job non sauté** (« tests-2 · runner-a ») : en file, en cours, succès, échec,
+  annulé, avec le runner qui l'exécute, ses heures et sa durée. Les jobs sautés sont listés dans
+  le panneau du run.
+- **Nœud de PR de l'étape CI** : tant que le journal n'a pas de verdict et qu'aucune fiche de
+  runner local ne porte la PR, son sous-titre reprend l'état du run GitHub.
+
+**Ce qui est montré ne dépend d'aucun lot** (auparavant, les runs finis n'étaient
+gardés 12 h que pour les branches d'un `run-lot.sh` vivant, 30 min sinon, et tout disparaissait dès
+qu'un lot était lancé autrement). Dépôts lus : ceux des runners locaux (`.runner`),
+`MONITOR_CI_GITHUB_REPOS` et `MONITOR_CI_GITHUB_DEFAULT_REPOS`. Pour chacun :
+
+- tout run **en cours ou en file** ;
+- pour chaque couple **(workflow, évènement, branche)**, le dernier run fini des **48 h**, ou des
+  **7 jours** si c'est un **échec**. Un échec n'est masqué que par un run plus récent du même
+  couple, jamais par le succès d'une autre branche ; `pull_request` et `workflow_dispatch` d'une
+  même branche sont deux couples. Un run **sauté** n'est jamais montré et ne masque rien ; un run
+  **annulé** est montré sans masquer le dernier verdict de son couple ;
+- au plus 12 runs par dépôt, plus les runs **épinglés** qui ne sont jamais coupés : en cours, et
+  **échecs de moins de 24 h**. Les épinglés restent dans la **vue active** (« en cours seulement »)
+  avec leurs jobs rouges ; le reste est dans la vue « inactifs ».
+
+Requêtes : `per_page=30` sans borne était noyé par les workflows planifiés (sauvegardes,
+sondes : des dizaines de runs en 2,5 jours sur un seul dépôt, dont une majorité sautés). La liste principale est
+bornée par `created>=<J-2>` et prend 100 runs (une seconde page si GitHub en annonce plus) ; les
+échecs de 7 jours ont leur propre liste `status=failure`, relue au plus toutes les 10 min. Les jobs
+des runs épinglés sont lus en premier. Les branches et PR des lots (`etapes.txt`, `REPO_<X>=` de
+`lot.conf`, journal de chaîne) ne servent plus qu'au rattachement.
+
+Jamais pendant le rendu : le graphe montre le dernier instantané, rafraîchi en tâche de fond
+toutes les 30 s quand un run est en cours, 90 s au repos, 2 min après un échec, 15 min si le quota
+API est atteint ; 12 s au plus par appel, 16 appels au plus par passage, jobs des runs finis mis en
+cache. Si `gh` échoue (absent, non authentifié, réseau, quota), le reste du graphe ne change pas
+et un indicateur discret « CI GitHub indisponible » apparaît dans le bandeau (cause et dernière
+lecture réussie en infobulle). `node scripts/verif-ci-github.mts` vérifie l'analyse et le cache
+avec un faux `gh`, et rejoue un scénario synthétique « CI sans lot »
+(`scripts/fixtures/visibilite-sans-lot`).
+
+### Agents CLI (`claude`, `codex`, `gemini`), quel que soit leur lanceur
+
+Le travail délégué ne passe plus forcément par les sous-agents OpenClaw : des `claude --print` sont
+lancés directement par `systemd-run`, un script de chaîne, `run-lot.sh` ou un terminal. La vue Graph garantit
+**un nœud par process d'agent CLI racine vivant** (un `claude` lancé par l'outil d'un autre `claude`
+fait partie de la passe de son parent), sans dépendre de `run-lot.sh` :
+
+- déjà porté par un nœud (session OpenClaw de la gateway, voie de lot, preuve en réel, job systemd
+  d'un agent avec un seul agent CLI) : pas de doublon, le job est **enrichi** — sous-titre
+  « claude · <début du prompt> », faits *Prompt* et *Répertoire de travail* ;
+- plusieurs agents CLI dans un même job (lot repris sans `run-lot.sh`) : un nœud par agent sous le
+  job ;
+- unité `systemd-run` qu'aucun agent ne revendique (nom libre) : un nœud `u:<unité>` ;
+- sinon (terminal, `nohup`) : un nœud sous l'agent dont le workspace contient son répertoire, à
+  défaut sous la gateway.
+
+Libellé : début lisible du prompt (`--print "<prompt>"` ou premier argument), sinon sous-commande
+de service (`codex app-server`), sinon répertoire de travail (`/proc/<pid>/cwd`). Sous-titre :
+lanceur déduit du cgroup (unité systemd, ex. `lot-demo-impl`, ou scope de session) et durée. Seules
+la ligne de commande déjà lue par `procs.ts`, le cgroup et le lien `cwd` sont lus (aucun transcript
+pour ces nœuds) ; `MONITOR_REDACT=1` masque libellés, prompts et faits.
+
+### Contrôle de visibilité (« travail invisible »)
+
+À chaque passage du graphe, `lib/coherence.ts` compare la réalité lue par le monitor à la **vue
+active** :
+
+- (a) chaque process d'agent CLI racine vivant est-il dans un nœud ?
+- (b) chaque run GitHub lu en cours, ou en échec de moins de 24 h (dernier verdict de son couple),
+  a-t-il son nœud ? (règle réécrite indépendamment de la sélection, non vérifiée si GitHub n'est
+  pas lu)
+- (c) chaque unité systemd utilisateur **transitoire** en cours (`systemd-run`) a-t-elle un nœud
+  (le sien, ou un nœud qui porte un de ses process) ?
+
+Le résultat est publié dans `/api/graph` (`coherence: { ok, missing[], pending[], checked,
+ciChecked }`). Un écart n'est signalé (`missing`, `ok: false`) qu'après plus de 2 passes d'affilée.
+Dans la vue Graph : **bandeau rouge persistant** « N éléments en cours ne sont pas affichés », liste
+dépliable ; sinon une **puce verte** discrète « tout est visible » (le détail des vérifications en
+infobulle).
+
+En ligne de commande (cron, timer) :
+
+```bash
+node scripts/verif-visibilite.mts                # 0 : tout est visible ; 1 : écart, monitor
+                                                 # injoignable ou sans champ `coherence`
+node scripts/verif-visibilite.mts --log          # en plus : écart écrit dans le journal
+journalctl --user -t openclaw-monitor            # (logger -t openclaw-monitor), rien d'autre
+node scripts/verif-visibilite.mts --url http://127.0.0.1:3299/api/graph?inactive=1
+```
+
+Le port vient de `PORT` (3200 par défaut). La sonde de santé (`healthcheck.sh`) ne sait que
+redémarrer, elle n'alerte pas : ce contrôle n'y est pas branché. Pour le lancer toutes les 5 min,
+copier `openclaw-monitor-visibilite.{service,timer}.example` dans `~/.config/systemd/user/` (sans
+`.example`, en remplaçant `__APP_DIR__` et `__NODE__`), puis
+`systemctl --user enable --now openclaw-monitor-visibilite.timer`. Aucun envoi de message externe.
+`node scripts/verif-coherence.mts` rejoue le scénario « CI sans lot » (aucun `run-lot.sh`,
+runs GitHub fictifs, 4 process `claude`) et les variantes où un élément manque.
 
 ### Cycle de lot (relais de `cycle-lot`)
 
@@ -248,6 +359,8 @@ budget de 8 Mo par cycle au démarrage (voir `lib/token-usage.ts`). L'instantan�
 
 - `GET /api/state` — instantané JSON complet
 - `GET /api/stream` — flux SSE, une trame toutes les 2 s
+- `GET /api/graph` — vue Graph active (ce qui tourne, et les échecs de CI de moins de 24 h) ;
+  `?inactive=1` ajoute les unités au repos. Champ `coherence` : contrôle de visibilité ci-dessus
 
 Les instantanés ne transportent aucun texte d'interface : chaque libellé produit par l'outil
 est émis sous forme de clé de traduction (voir `lib/i18n.ts`) et rendu par le navigateur dans

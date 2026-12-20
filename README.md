@@ -119,9 +119,13 @@ Every setting goes through environment variables.
 | `HOSTNAME` | `127.0.0.1` | listening interface |
 | `OPENCLAW_HOME` | `~/.openclaw` | root of the supervised install |
 | `MONITOR_REDACT` | — | `1` masks all business content (see below) |
-| `MONITOR_PLAN_USAGE` | — | `0` disables the Anthropic plan-usage card (no network call) and its *By model* tab (no transcript scan) |
+| `MONITOR_PLAN_USAGE` | — | `0` disables the plan-usage card (no network call) and its *By model* tab (no transcript scan) |
+| `CODEX_HOME` | `~/.codex` | Codex CLI directory: read-only ChatGPT session for 5h and weekly limits (OpenClaw fallback if missing or expired). Refreshes every 5 min, disabled by `MONITOR_PLAN_USAGE=0` |
 | `MONITOR_PLAN_TTL_MS` | `600000` | polling interval of the usage endpoint; the API grants about one call every 5 min, going lower gets the account rate-limited |
 | `MONITOR_CI_STATE_DIR` | `~/ci-runner/etat` | state files written by the local CI runner hooks (`<runner>.json`, `historique.jsonl`), see *Local CI jobs* |
+| `MONITOR_CI_GITHUB` | — | `0` disables GitHub CI reading (no `gh` call), see *GitHub CI* |
+| `MONITOR_CI_GITHUB_REPOS` | — | extra GitHub repositories to watch (`owner/a,owner/b`) |
+| `MONITOR_CI_GITHUB_DEFAULT_REPOS` | *(empty)* | comma-separated repositories tried by default (e.g. `acme/app-back,acme/app-front`), kept only if `gh` can see them (404/403 silently ignored, retried after 1 h); empty: none |
 | `MONITOR_CI_UNIT_RE` | `^gh-runner-[\w.-]+\.service$` | systemd `--user` units treated as self-hosted GitHub Actions runners |
 | `MONITOR_TRELLO_BOARD` | — | short id of the Trello board shown in the *Work* tab; empty: no Trello |
 | `CYCLE_LOT_CYCLES_DIR` | `~/agentic-dev/cycles` | batch cycle states (`<version>/etat.json`) and relay heartbeat (`.veille.json`) written by `cycle-lot` ([agentic-dev](https://github.com/proxydis/agentic-dev)) |
@@ -196,13 +200,115 @@ units), the Graph view shows them without any network call:
   (and the `sleep` holding the slot) is accounted on the PR node; the runner base processes
   stay on the runner node.
 - **Clickable GitHub links** (job, run, PR, PR checks): they open from any machine of the
-  network, the monitor itself never calls GitHub.
+  network; this local part never calls GitHub.
 
 Sources: the batch chain log (`CI : …` lines written by `ci_fin`), the runner hook state files
 (`MONITOR_CI_STATE_DIR`), `.runner` in the runner install directory, and the unit cgroup under
 `/sys/fs/cgroup/user.slice/user-<uid>.slice/user@<uid>.service/app.slice/`. A state file
 saying “queued” or “running” while the runner has no `Runner.Worker` process is shown as an
 interrupted job. `node scripts/verif-ci-local.mts` checks the parsing offline.
+
+### GitHub CI (jobs running on other machines)
+
+Jobs that run on other machines, or on local runners without the state hook, are invisible to
+local CI. The Graph view therefore also reads the GitHub Actions runs of the watched repositories, **read-only**, through the
+machine's already authenticated `gh` (`gh api --method GET`; the monitor reads or stores no token):
+
+- **One node per run** (“GitHub CI · back · Back CI/CD · #331”): under the batch CI-step PR,
+  else under the batch of its branch, else under the stable **“GitHub CI · <repo>”** node of the
+  gateway; running (“tests-1 @ runner-a · 3/7 jobs finished”), queued, green or red (red jobs),
+  with run / PR / checks links. Attachment never decides whether the node exists.
+- **One node per non-skipped job** (“tests-2 · runner-a”): queued, running, success, failure,
+  cancelled, with the runner executing it, its times and duration. Skipped jobs are listed on
+  the run panel.
+- **Batch CI-step PR node**: while the chain log has no verdict and no local runner state file
+  carries the PR, its subtitle shows the GitHub run state.
+
+**What is shown no longer depends on any batch** (previously, finished runs were kept 12 h
+only for the branches of a live `run-lot.sh`, 30 min otherwise, so everything vanished as soon as
+a batch was launched another way). Repositories read: local runners (`.runner`),
+`MONITOR_CI_GITHUB_REPOS` and `MONITOR_CI_GITHUB_DEFAULT_REPOS`. For each one:
+
+- every run **in progress or queued**;
+- for each **(workflow, event, branch)** pair, the last finished run of the last **48 h**, or
+  **7 days** for a **failure**. A failure is only hidden by a newer run of the same pair, never by
+  a success on another branch; `pull_request` and `workflow_dispatch` on one branch are two pairs.
+  A **skipped** run is never shown and hides nothing; a **cancelled** run is shown without hiding
+  the last verdict of its pair;
+- at most 12 runs per repository, plus **pinned** runs that are never cut: in progress, and
+  **failures younger than 24 h**. Pinned runs stay in the **active view** (“running only”) with
+  their red jobs; the rest is in the “inactive” view.
+
+Requests: an unbounded `per_page=30` was drowned by scheduled workflows (backups, probes:
+dozens of runs in 2.5 days on a single repository, most of them skipped). The main list is bounded by
+`created>=<D-2>` and takes 100 runs (a second page if GitHub reports more); 7-day failures have
+their own `status=failure` list, re-read at most every 10 min. Jobs of pinned runs are read
+first. Batch branches and PRs (`etapes.txt`, `REPO_<X>=` of `lot.conf`, chain log) are only used
+for attachment now.
+
+Never during rendering: the graph shows the last snapshot, refreshed in the background every
+30 s while a run is active, 90 s when idle, 2 min after a failure, 15 min once the API quota is
+hit; at most 12 s per call and 16 calls per pass, jobs of finished runs cached. When `gh` fails
+(missing, not authenticated, network, quota) the rest of the graph is unaffected and a discreet
+“GitHub CI unavailable” chip appears in the HUD (cause and last successful read in its tooltip).
+`node scripts/verif-ci-github.mts` checks parsing and caching with a fake `gh`, and replays a
+synthetic “CI without batch” scenario (`scripts/fixtures/visibilite-sans-lot`).
+
+### Agent CLIs (`claude`, `codex`, `gemini`), whatever launched them
+
+Delegated work no longer always goes through OpenClaw subagents: `claude --print` processes are
+started directly by `systemd-run`, a chain script, `run-lot.sh` or a terminal. The Graph view
+guarantees **one node per live root agent-CLI process** (a `claude` started by another `claude`'s
+tool belongs to its parent's pass), without depending on `run-lot.sh`:
+
+- already carried by a node (gateway OpenClaw session, batch lane, real-world proof, agent systemd
+  job with a single agent CLI): no duplicate, the job is **enriched** — subtitle
+  “claude · <start of the prompt>”, *Prompt* and *Working directory* facts;
+- several agent CLIs in one job (batch resumed without `run-lot.sh`): one node per agent under the
+  job;
+- a `systemd-run` unit no agent claims (free name): a `u:<unit>` node;
+- otherwise (terminal, `nohup`): a node under the agent whose workspace contains its directory,
+  else under the gateway.
+
+Label: readable start of the prompt (`--print "<prompt>"` or first argument), else service
+subcommand (`codex app-server`), else working directory (`/proc/<pid>/cwd`). Subtitle: launcher
+taken from the cgroup (systemd unit, e.g. `lot-demo-impl`, or session scope) and duration. Only the
+command line already read by `procs.ts`, the cgroup and the `cwd` link are read (no transcript for
+these nodes); `MONITOR_REDACT=1` hides labels, prompts and facts.
+
+### Visibility check (“invisible work”)
+
+On every graph pass, `lib/coherence.ts` compares what the monitor reads with the **active view**:
+
+- (a) is every live root agent-CLI process in a node?
+- (b) does every GitHub run read as in progress, or failed less than 24 h ago (last verdict of its
+  pair), have its node? (rule rewritten independently of the selection; skipped when GitHub is
+  not read)
+- (c) does every running **transient** systemd user unit (`systemd-run`) have a node (its own, or
+  one carrying one of its processes)?
+
+The result is published in `/api/graph` (`coherence: { ok, missing[], pending[], checked,
+ciChecked }`). A gap is only reported (`missing`, `ok: false`) after more than 2 consecutive
+passes. In the Graph view: a **persistent red banner** “N running items are not displayed” with an
+expandable list; otherwise a discreet **green chip** “all visible” (details in its tooltip).
+
+From the command line (cron, timer):
+
+```bash
+node scripts/verif-visibilite.mts                # 0: all visible; 1: gap, monitor unreachable
+                                                 # or no `coherence` field
+node scripts/verif-visibilite.mts --log          # also writes a gap to the journal
+journalctl --user -t openclaw-monitor            # (logger -t openclaw-monitor), nothing else
+node scripts/verif-visibilite.mts --url http://127.0.0.1:3299/api/graph?inactive=1
+```
+
+The port comes from `PORT` (3200 by default). The healthcheck (`healthcheck.sh`) only restarts, it
+does not alert, so this check is not wired into it. To run it every 5 min, copy
+`openclaw-monitor-visibilite.{service,timer}.example` to `~/.config/systemd/user/` (without
+`.example`, replacing `__APP_DIR__` and `__NODE__`), then
+`systemctl --user enable --now openclaw-monitor-visibilite.timer`. No external message is sent.
+`node scripts/verif-coherence.mts` replays the “CI without batch” scenario (no `run-lot.sh`,
+synthetic GitHub runs, 4 `claude` processes) and the variants where an item is missing.
 
 ### Batch cycle (`cycle-lot` relay)
 
@@ -243,6 +349,8 @@ over SSE every 2 s. The service is capped at `MemoryMax=600M`.
 
 - `GET /api/state` — full JSON snapshot
 - `GET /api/stream` — SSE stream, one frame every 2 s
+- `GET /api/graph` — active Graph view (what is running, plus CI failures younger than 24 h);
+  `?inactive=1` adds idle units. `coherence` field: visibility check above
 
 Snapshots carry no interface text: any label produced by the tool is emitted as a
 translation key (see `lib/i18n.ts`) and rendered by the browser in the selected language.

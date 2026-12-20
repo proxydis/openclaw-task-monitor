@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { GraphData, GraphNode, GraphProc, Snapshot, TokenUsage, UnitState } from '@/lib/types';
 import { stateLabel } from '@/lib/i18n';
+import { coherenceBanner } from '@/lib/coherence';
 import { useI18n } from './LangProvider';
 import { ago, clock, dur, lvl, mb, mbShort, resetIn, tokens, tokensFull } from './format';
 import './graph.css';
@@ -77,6 +78,7 @@ const KIND_RANK: Record<GraphNode['kind'], number> = {
   lane: 4,
   systemd: 4,
   cycle: 4,
+  cli: 5,
   ci: 5,
   detached: 5,
   cron: 6,
@@ -139,6 +141,8 @@ function visibleNodes(
   const byId = new Map(g.nodes.map((n) => [n.id, n]));
   const keep = new Set<string>();
   const wanted = (n: GraphNode): boolean => {
+    // épinglé (échec de CI de moins de 24 h) : visible même en « en cours seulement »
+    if (n.pinned) return true;
     if (f.runningOnly) return n.state === 'running';
     if (n.state === 'running') return true;
     if (n.state === 'idle' || n.state === 'scheduled' || n.state === 'paused' || n.state === 'unknown') return f.showIdle;
@@ -170,7 +174,7 @@ function collapse(
 ): VNode[] {
   const byParent = new Map<string, GraphNode[]>();
   for (const n of nodes) {
-    if (n.parent === null || n.state === 'running') continue;
+    if (n.parent === null || n.state === 'running' || n.pinned) continue;
     const arr = byParent.get(n.parent) ?? [];
     arr.push(n);
     byParent.set(n.parent, arr);
@@ -276,7 +280,10 @@ function Card({
   const title = cardTitle(n.kind === 'agent' ? String(n.label) : m(n.label));
   const modelBits = [n.model ? n.model.split('/').pop() : null, n.effort ? (n.effortSrc && n.effortSrc !== 'cli' ? `${n.effort}*` : n.effort) : null].filter(Boolean).join(' · ');
   // une voie montre son étape plutôt que son effort : c'est ce qui la distingue de sa voisine
-  const sub = n.kind === 'lane' ? (n.sub ? m(n.sub) : '') || modelBits : modelBits || (n.sub ? m(n.sub) : '');
+  // voie, agent CLI, job enrichi du prompt de son agent : le sous-titre (étape, lanceur et durée,
+  // début du prompt) dit plus que le modèle et l'effort, qui restent dans le panneau
+  const subFirst = n.kind === 'lane' || n.kind === 'cli' || (typeof n.sub === 'object' && n.sub?.k === 'graph.cli.jobSub');
+  const sub = subFirst ? (n.sub ? m(n.sub) : '') || modelBits : modelBits || (n.sub ? m(n.sub) : '');
   const tok = totalTokens(n.turnUsage ?? n.usage);
   const tokMark = (n.turnUsage ?? n.usage)?.approx ? '~' : '';
   // CI locale : étiquette « CI » à la place du rôle, plus courte, qui laisse la place au nom du runner
@@ -481,6 +488,9 @@ export function GraphView({
     });
   };
 
+  // garde-fou « travail invisible » : bandeau rouge persistant tant que le serveur signale un écart
+  const coh = coherenceBanner(data?.coherence);
+
   const counts = useMemo(() => {
     const c = { agents: 0, subagents: 0, jobs: 0 };
     for (const n of nodes) {
@@ -495,22 +505,58 @@ export function GraphView({
   return (
     <div ref={wrap} className={`gv-wrap${full ? ' full' : ''}`}>
       <div className="gv-stage">
-      <div className="gv-hud">
-        <span className="gv-chip a">
-          <b>{counts.agents}</b> {t('graph.hud.agents')}
-        </span>
-        <span className="gv-chip s">
-          <b>{counts.subagents}</b> {t('graph.hud.subagents')}
-        </span>
-        <span className="gv-chip j">
-          <b>{counts.jobs}</b> {t('graph.hud.jobs')}
-        </span>
-        <span className="gv-chip p" title={t('graph.hud.procsTip')}>
-          <b>{data?.procCount ?? 0}</b> {t('graph.hud.procs')}
-        </span>
-        {err ? <span className="gv-chip e">{t('graph.err')}</span> : null}
+      <div className="gv-indicators">
+        <div className="gv-hud">
+          <span className="gv-chip a">
+            <b>{counts.agents}</b> {t('graph.hud.agents')}
+          </span>
+          <span className="gv-chip s">
+            <b>{counts.subagents}</b> {t('graph.hud.subagents')}
+          </span>
+          <span className="gv-chip j">
+            <b>{counts.jobs}</b> {t('graph.hud.jobs')}
+          </span>
+          <span className="gv-chip p" title={t('graph.hud.procsTip')}>
+            <b>{data?.procCount ?? 0}</b> {t('graph.hud.procs')}
+          </span>
+          {err ? <span className="gv-chip e">{t('graph.err')}</span> : null}
+          {coh.level === 'ok' && data?.coherence ? (
+            <span
+              className="gv-chip ok"
+              title={t(data.coherence.ciChecked ? 'graph.coh.okTip' : 'graph.coh.okTipNoCi', {
+                procs: data.coherence.checked.procs,
+                ci: data.coherence.checked.ci,
+                units: data.coherence.checked.units,
+              })}
+            >
+              <i className="dot" aria-hidden="true" /> {t('graph.coh.ok')}
+            </span>
+          ) : null}
+          {data?.ciGithub?.state === 'unavailable' ? (
+            <span
+              className="gv-chip w"
+              title={t('graph.hud.ghDownTip', { err: data.ciGithub.error ?? '—', at: clock(lang, data.ciGithub.fetchedAt) })}
+            >
+              {t('graph.hud.ghDown')}
+            </span>
+          ) : null}
+        </div>
+        {full && snap ? <SysStrip snap={snap} /> : null}
       </div>
-      {full && snap ? <SysStrip snap={snap} /> : null}
+      {coh.level === 'alert' ? (
+        <details className="gv-coh" role="alert">
+          <summary title={t('graph.coh.alertTip')}>⚠ {t('graph.coh.alert', { n: coh.n })}</summary>
+          <p>{t('graph.coh.alertTip')}</p>
+          <ul>
+            {coh.items.map((it) => (
+              <li key={it.id}>
+                <span className="k">{t(`graph.coh.kind.${it.kind}`)}</span> <code>{it.label ?? it.id}</code>{' '}
+                <span className="p">{t('graph.coh.passes', { n: it.passes })}</span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
       <div className="gv-tools">
         <button type="button" onClick={() => zoomBy(1.25)} aria-label={t('graph.zoomIn')} title={t('graph.zoomIn')}>
           +
@@ -645,13 +691,14 @@ function Gauge({ k, v, pct, tip, alert }: { k: string; v: string; pct?: number; 
   );
 }
 
-/** CPU, RAM, SWAP, gateway et limite hebdomadaire Claude, en compact : tout vient du snapshot déjà reçu */
+/** CPU, RAM, SWAP, gateway et quotas, en compact : tout vient du snapshot déjà reçu */
 function SysStrip({ snap }: { snap: Snapshot }) {
   const { t, lang } = useI18n();
   const h = snap.host;
   const memPct = h.memTotalMb ? (h.memUsedMb / h.memTotalMb) * 100 : 0;
   const swapPct = h.swapTotalMb ? (h.swapUsedMb / h.swapTotalMb) * 100 : 0;
   const weekly = snap.plan?.limits.find((l) => l.kind === 'weekly_all') ?? snap.plan?.limits.find((l) => l.group === 'weekly');
+  const chatgpt = snap.chatgpt;
   const gw = snap.gateway;
   return (
     <div className="gv-sysbar">
@@ -683,6 +730,23 @@ function SysStrip({ snap }: { snap: Snapshot }) {
           tip={resetIn(lang, weekly.resetsAt) ?? undefined}
           alert={weekly.percent >= 90}
         />
+      ) : null}
+      {chatgpt ? (
+        <div className="gv-chatgpt">
+          {(['weekly', 'session'] as const).map((group) => {
+            const limit = chatgpt.limits.find((l) => l.group === group);
+            return (
+              <Gauge
+                key={group}
+                k={t(group === 'weekly' ? 'graph.sys.chatgpt' : 'graph.sys.chatgptSession')}
+                v={limit ? `${limit.percent} %${chatgpt.error ? ' *' : ''}` : '—'}
+                pct={limit?.percent}
+                tip={chatgpt.error ? t('plan.chatgptUnavailable') : resetIn(lang, limit?.resetsAt ?? null) ?? undefined}
+                alert={!!limit && limit.percent >= 90}
+              />
+            );
+          })}
+        </div>
       ) : null}
     </div>
   );

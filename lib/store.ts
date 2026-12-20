@@ -2,6 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { toSubagentRow, type SubagentDbRow, type SubagentRow } from './subagent-row';
+
+export type { SubagentRow } from './subagent-row';
 
 /** Racine OpenClaw à superviser. Surchargeable via OPENCLAW_HOME. */
 export const OC_HOME = process.env.OPENCLAW_HOME || path.join(os.homedir(), '.openclaw');
@@ -540,23 +543,6 @@ export type TaskRow = {
   terminal_outcome: string | null;
 };
 
-export type SubagentRow = {
-  run_id: string;
-  child_session_key: string;
-  requester_session_key: string;
-  task: string;
-  task_name: string | null;
-  label: string | null;
-  model: string | null;
-  workspace_dir: string | null;
-  spawn_mode: string | null;
-  created_at: number;
-  started_at: number | null;
-  ended_at: number | null;
-  ended_reason: string | null;
-  pause_reason: string | null;
-};
-
 export type FlowRow = {
   flow_id: string;
   shape: string | null;
@@ -633,39 +619,6 @@ function asNum(v: unknown): number | null {
 
 function asStr(v: unknown): string | null {
   return typeof v === 'string' && v ? v : null;
-}
-
-/**
- * `subagent_runs` (OpenClaw >= 2026.9.2) : six colonnes, tout le détail est passé
- * dans le blob `payload_json`. On reconstruit `SubagentRow` à l'identique pour l'aval.
- */
-type SubagentDbRow = {
-  run_id: string;
-  child_session_key: string | null;
-  requester_session_key: string | null;
-  created_at: number;
-  payload_json: string | null;
-};
-
-function toSubagentRow(r: SubagentDbRow): SubagentRow {
-  const p = parseJson(r.payload_json) ?? {};
-  const exec = p?.execution ?? {};
-  return {
-    run_id: r.run_id,
-    child_session_key: r.child_session_key ?? asStr(p?.childSessionKey) ?? '',
-    requester_session_key: r.requester_session_key ?? asStr(p?.requesterSessionKey) ?? '',
-    task: asStr(p?.task) ?? '',
-    task_name: asStr(p?.taskName),
-    label: asStr(p?.label),
-    model: asStr(p?.model),
-    workspace_dir: asStr(p?.workspaceDir),
-    spawn_mode: asStr(p?.spawnMode),
-    created_at: r.created_at,
-    started_at: asNum(exec?.startedAt) ?? asNum(p?.sessionStartedAt),
-    ended_at: asNum(exec?.endedAt),
-    ended_reason: asStr(p?.endedReason),
-    pause_reason: null, // aucun équivalent dans le nouveau schéma
-  };
 }
 
 /** `cron_jobs` (OpenClaw >= 2026.9.2) : la déclaration est dans `job_json`, l'état dans `state_json`. */

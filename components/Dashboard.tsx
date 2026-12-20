@@ -436,11 +436,13 @@ function ModelUsageView({ usage, dim }: { usage: ModelUsage | null; dim: 'model'
 
 function PlanCard({
   plan,
+  chatgpt,
   models,
   refresh,
   busy,
 }: {
   plan: PlanUsage;
+  chatgpt: PlanUsage | null;
   models: ModelUsage | null;
   refresh: () => void;
   busy: boolean;
@@ -448,16 +450,20 @@ function PlanCard({
   const { lang, t: tr, m } = useI18n();
   const now = useNow(20_000);
   const [tab, setTab] = usePersisted('monitor.plan.tab', 'limits', PLAN_TABS);
-  const session = plan.limits.filter((l) => l.group === 'session');
-  const weekly = plan.limits.filter((l) => l.group === 'weekly');
-  const other = plan.limits.filter((l) => l.group === 'other');
+  const limits = plan.limits;
+  const chatgptLimits = (['session', 'weekly'] as const).flatMap(
+    (group) => chatgpt?.limits.filter((l) => l.group === group) ?? [],
+  );
+  const session = limits.filter((l) => l.group === 'session');
+  const weekly = limits.filter((l) => l.group === 'weekly');
+  const other = limits.filter((l) => l.group === 'other');
   const throttled = typeof plan.error === 'object' && plan.error?.k === 'plan.err.throttled';
 
   return (
     <div className="panel plan">
       <header>
         <h2>{tr('plan.title')}</h2>
-        {plan.planLabel ? <span className="plan-tier">{plan.planLabel}</span> : null}
+        {plan.planLabel ? <span className="plan-tier">Claude {plan.planLabel}</span> : null}
       </header>
       <div className="plan-tabs" role="tablist">
         {PLAN_TABS.map((k) => (
@@ -485,7 +491,7 @@ function PlanCard({
               // restent affichées, la note explique seulement pourquoi elles ne bougent plus.
               <div className={throttled ? 'plan-note' : 'plan-err'}>{m(plan.error)}</div>
             ) : null}
-            {!plan.limits.length && !plan.error ? (
+            {!limits.length && !chatgptLimits.length && !plan.error ? (
               <div className="empty">{plan.fetchedAt ? tr('plan.empty') : tr('plan.loading')}</div>
             ) : null}
             {session.map((l) => (
@@ -498,15 +504,25 @@ function PlanCard({
             {other.map((l) => (
               <PlanRow key={l.id} limit={l} now={now} />
             ))}
+            {chatgptLimits.length || chatgpt?.error ? <div className="section-t">ChatGPT</div> : null}
+            {chatgpt?.error ? <div className="plan-note">{m(chatgpt.error)}</div> : null}
+            {chatgptLimits.map((l) => (
+              <PlanRow key={l.id} limit={l} now={now} />
+            ))}
           </div>
           <div className="plan-foot">
-            <span>{tr('plan.updated', { ago: agoRel(lang, plan.fetchedAt, now) })}</span>
+            <span>
+              Claude · {tr('plan.updated', { ago: agoRel(lang, plan.fetchedAt, now) })}
+              {chatgpt?.fetchedAt ? (
+                <><br />ChatGPT · {tr('plan.updated', { ago: agoRel(lang, chatgpt.fetchedAt, now) })}</>
+              ) : null}
+            </span>
             <button
               type="button"
               className={`plan-refresh${busy ? ' busy' : ''}`}
               title={tr('plan.refresh')}
               aria-label={tr('plan.refresh')}
-              disabled={busy || throttled}
+              disabled={busy || (throttled && !chatgpt)}
               onClick={refresh}
             >
               ↻
@@ -1457,7 +1473,7 @@ function DashboardInner() {
 
         <div className="side">
           {plan ? (
-            <PlanCard plan={plan} models={snap?.modelUsage ?? null} refresh={refreshPlan} busy={planBusy} />
+            <PlanCard plan={plan} chatgpt={snap?.chatgpt ?? null} models={snap?.modelUsage ?? null} refresh={refreshPlan} busy={planBusy} />
           ) : null}
           {tab === 'graph' ? (
             <GraphDetail data={graph.data} selId={graphSel} onSelect={setGraphSel} />
