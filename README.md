@@ -130,6 +130,8 @@ Every setting goes through environment variables.
 | `MONITOR_TRELLO_BOARD` | — | short id of the Trello board shown in the *Work* tab; empty: no Trello |
 | `CYCLE_LOT_CYCLES_DIR` | `~/agentic-dev/cycles` | batch cycle states (`<version>/etat.json`) and relay heartbeat (`.veille.json`) written by `cycle-lot` ([agentic-dev](https://github.com/proxydis/agentic-dev)) |
 | `CYCLE_LOT_RELAY_UNIT` | `cycle-lot-relais` | systemd `--user` unit of the batch cycle relay, without suffix |
+| `CYCLE_MOBILE_CYCLES_DIR` | *(empty)* | mobile batch cycle states (`M<x.y.z>/etat.json`) and relay heartbeat (`.veille.json`) written by `cycle-mobile`; empty: mobile cycle not shown, see *Mobile batch cycle* |
+| `CYCLE_MOBILE_RELAY_UNIT` | `cycle-mobile-relais` | systemd `--user` unit of the mobile cycle relay, without suffix |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | where the Claude Code OAuth token is read from (read-only) |
 
 With systemd, edit the generated unit then reload:
@@ -329,6 +331,43 @@ waits for.
 
 Sources: `CYCLE_LOT_CYCLES_DIR` (`<version>/etat.json`, `.veille.json`); the monitor itself makes
 no network call. `node scripts/verif-cycle-lot.mts` checks the reading offline.
+
+### Mobile batch cycle (`cycle-mobile` relay)
+
+Mobile batches (`M<x.y.z>`, iOS / shared / Android lanes) follow their own cycle, `cycle-mobile`,
+with its own relay and steps. Once `CYCLE_MOBILE_CYCLES_DIR` is set, the Graph view shows them
+the same way as web batches: a “Mobile batch cycle relay” node under the gateway (failed when its
+heartbeat is older than 6 minutes; kept in the full view even without a batch, *idle*), and one
+node per batch (“Mobile batch M0.2.0 cycle”) with its step, hand, review rounds (out of 5), batch
+and delivery PRs, wake-ups and stop note. A delivered or abandoned batch stays visible 24 h.
+
+- **Steps where nobody acts** (the hand is on the relay): `ci-pr`, `ci-release`, `ci-livraison`,
+  `etiquette` (the relay waits for GitHub), `attente-banc`, `banc-release`,
+  `installation-validation`, `validation-ipad` (the relay waits for the iPad, or for the Xcode Cloud
+  build; `attente-banc` waits for the CI once every bench is done). `pause-quota` and `arret` are
+  shown paused; the other steps show who has the hand.
+- **Children of the batch node**: the CI of each batch or delivery PR (verdict of the CI judge),
+  the release push, the iPad bench of each PR and of the release, the Xcode Cloud build and iPad
+  install, the validation routes.
+- **Panel**: iPad bench per PR (required, state, detail) and waivers, iPad awaited since and
+  reminders, branch followed by the iPad watcher and advance of its worktree, Xcode Cloud 80 %
+  notice and lifted threshold, quota pause with its resume time, stop step and reminders, open
+  interventions and settings, red CI runs in a row, lanes, units prefix.
+- Only `M<x.y.z>/etat.json` is read: `etat.essai.json` (dry-run mode), `etat.json.prec` and folders
+  that are not mobile batches are ignored; an unreadable state keeps its last reading. The mobile
+  state does not record the Trello list of each card: the node shows the batch cards and pending
+  moves, without the `done/total` gauge.
+
+Example drop-in (`~/.config/systemd/user/openclaw-monitor.service.d/85-cycle-mobile.conf`), then
+`systemctl --user daemon-reload && systemctl --user restart openclaw-monitor.service`:
+
+```ini
+[Service]
+Environment=CYCLE_MOBILE_CYCLES_DIR=/path/to/mobile/cycles
+Environment=CYCLE_MOBILE_RELAY_UNIT=cycle-mobile-relais
+```
+
+`node scripts/verif-cycle-mobile.mts` checks the reading offline (one fixture per step).
 
 ### Running tasks
 

@@ -132,6 +132,8 @@ Tout se règle par variables d'environnement.
 | `MONITOR_TRELLO_BOARD` | — | identifiant court du tableau Trello de l'onglet *Travail* ; vide : pas de Trello |
 | `CYCLE_LOT_CYCLES_DIR` | `~/agentic-dev/cycles` | états des cycles de lot (`<version>/etat.json`) et pouls du relais (`.veille.json`) écrits par `cycle-lot` ([agentic-dev](https://github.com/proxydis/agentic-dev)) |
 | `CYCLE_LOT_RELAY_UNIT` | `cycle-lot-relais` | unité systemd `--user` du relais du cycle de lot, sans suffixe |
+| `CYCLE_MOBILE_CYCLES_DIR` | *(vide)* | états des cycles de lot mobiles (`M<x.y.z>/etat.json`) et pouls du relais (`.veille.json`) écrits par `cycle-mobile` ; vide : cycle mobile non affiché, voir *Cycle de lot mobile* |
+| `CYCLE_MOBILE_RELAY_UNIT` | `cycle-mobile-relais` | unité systemd `--user` du relais du cycle mobile, sans suffixe |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | emplacement du jeton OAuth Claude Code (lecture seule) |
 
 Avec systemd, éditer l'unité générée puis recharger :
@@ -339,6 +341,43 @@ relais attend.
 
 Sources : `CYCLE_LOT_CYCLES_DIR` (`<version>/etat.json`, `.veille.json`) ; le monitor lui-même ne
 fait aucun appel réseau. `node scripts/verif-cycle-lot.mts` vérifie la lecture hors serveur.
+
+### Cycle de lot mobile (relais de `cycle-mobile`)
+
+Les lots mobiles (`M<x.y.z>`, voies iOS / commun / Android) suivent leur propre cycle,
+`cycle-mobile`, avec son relais et ses étapes. Une fois `CYCLE_MOBILE_CYCLES_DIR` posée, la vue
+Graph les montre comme les lots web : un nœud « Relais du cycle de lot mobile » sous la gateway (en
+échec quand son pouls a plus de 6 min ; gardé dans la vue complète même sans lot, *au repos*), et
+un nœud par lot (« Cycle du lot mobile M0.2.0 ») : étape, main, aller-retours (sur 5), PR du lot et
+de livraison, réveils, note d'arrêt. Un lot livré ou abandonné reste visible 24 h.
+
+- **Étapes où personne n'agit** (main au relais) : `ci-pr`, `ci-release`, `ci-livraison`,
+  `etiquette` (le relais attend GitHub), `attente-banc`, `banc-release`, `installation-validation`,
+  `validation-ipad` (le relais attend l'iPad, ou la compilation Xcode Cloud ; `attente-banc`
+  attend la CI une fois tous les bancs finis). `pause-quota` et `arret` sont montrées en pause ;
+  les autres étapes disent qui a la main.
+- **Enfants du nœud du lot** : la CI de chaque PR du lot ou de livraison (verdict du juge de CI),
+  le push de la release, le banc iPad de chaque PR et de la release, la compilation Xcode Cloud et
+  l'installation sur l'iPad, les parcours de validation.
+- **Panneau** : banc iPad par PR (exigé, état, détail) et dérogations, iPad attendu depuis et
+  rappels, branche suivie par le veilleur iPad et avance de son worktree, avis Xcode Cloud à 80 %
+  et seuil levé, pause-quota avec son heure de reprise, étape de reprise et rappels d'un arrêt,
+  interventions et réglages ouverts, rouges de CI de suite, voies, préfixe des units.
+- Seul `M<x.y.z>/etat.json` est lu : `etat.essai.json` (mode essai), `etat.json.prec` et les
+  dossiers qui ne sont pas des lots mobiles sont ignorés ; un état illisible garde sa dernière
+  lecture. L'état mobile ne garde pas la liste Trello de chaque carte : le nœud montre les cartes
+  du lot et les déplacements en retard, sans la jauge `faites/total`.
+
+Exemple de drop-in (`~/.config/systemd/user/openclaw-monitor.service.d/85-cycle-mobile.conf`), puis
+`systemctl --user daemon-reload && systemctl --user restart openclaw-monitor.service` :
+
+```ini
+[Service]
+Environment=CYCLE_MOBILE_CYCLES_DIR=/chemin/vers/mobile/cycles
+Environment=CYCLE_MOBILE_RELAY_UNIT=cycle-mobile-relais
+```
+
+`node scripts/verif-cycle-mobile.mts` vérifie la lecture hors serveur (une fixture par étape).
 
 ### Tâches en cours
 
