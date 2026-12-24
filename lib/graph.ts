@@ -34,7 +34,8 @@ import {
   type LaneInfo,
   type ReelRun,
 } from './lot-chain';
-import { RELAY_UNIT, readCycles } from './cycle-lot';
+import { RELAY_UNIT, readCycles, type CycleRead } from './cycle-lot';
+import { MOBILE_RELAY_UNIT, readMobileCycles } from './cycle-mobile';
 import { childIndex, unitOfPid, type RawProc } from './procs';
 import { OC_HOME, REDACT } from './store';
 import { readSessionTokens, sumTokens } from './token-usage';
@@ -1425,80 +1426,98 @@ export function buildGraph(ctx: GraphCtx): GraphData {
 
   // --- cycle de lot (`cycle-lot` et son relais systemd) : un nœud par lot sous le relais, et les runs
   // GitHub qu'il attend. Ces attentes n'ont aucun process : sans ces nœuds, un lot en attente de sa CI
-  // de release ou de sa mise en production ne laisserait aucune trace dans le graphe.
-  const cyc = readCycles(now);
-  if (cyc.relay && (cyc.cycles.length || cyc.relay.noteIsError)) {
-    const relayPids: number[] = [];
-    for (const p of procs.values()) {
-      if (placed.has(p.pid) || !/cycle-lot|openclaw|(^|\/)gh(\s|$)/.test(p.cmd)) continue;
-      if (unitOfPid(p.pid) === `${RELAY_UNIT}.service`) relayPids.push(p.pid);
-    }
-    const list = procsOf(relayPids);
-    const relayId = push({
-      id: 'cyc:relais',
-      parent: 'gw',
-      role: 'infra',
-      kind: 'service',
-      label: { k: 'graph.cycle.relay' },
-      sub: cyc.relay.sub,
-      state: cyc.relay.state,
-      startedAt: cyc.relay.last,
-      endedAt: null,
-      model: null,
-      effort: null,
-      activity: list.length ? { type: 'command', text: REDACT ? null : list[0].cmd.slice(0, CMD_MAX) } : NONE,
-      usage: null,
-      turnUsage: null,
-      res: resOf(list),
-      procs: list,
-      facts: cyc.relay.facts,
-      note: cyc.relay.note,
-      noteIsError: cyc.relay.noteIsError,
+  // de release ou de sa mise en production ne laisserait aucune trace dans le graphe. Deux familles, même
+  // rendu : le cycle web, puis le cycle mobile (`cycle-mobile`) quand `CYCLE_MOBILE_CYCLES_DIR` est posée ;
+  // le relais mobile reste dans la vue complète même sans lot (état « au repos »), pour qu'on voie qu'il est lu.
+  const cycleFamilies: { cyc: CycleRead; relayId: string; relayLabel: Msg; relayUnit: string; cmd: RegExp; idleRelay: boolean }[] = [
+    { cyc: readCycles(now), relayId: 'cyc:relais', relayLabel: { k: 'graph.cycle.relay' }, relayUnit: RELAY_UNIT, cmd: /cycle-lot|openclaw|(^|\/)gh(\s|$)/, idleRelay: false },
+  ];
+  const mobileCyc = readMobileCycles(now);
+  if (mobileCyc) {
+    cycleFamilies.push({
+      cyc: mobileCyc,
+      relayId: 'cyc:mobile:relais',
+      relayLabel: { k: 'graph.cycle.relayMobile' },
+      relayUnit: MOBILE_RELAY_UNIT,
+      cmd: /cycle-mobile|ci_mobile|ipad_file|openclaw|(^|\/)(gh|git)(\s|$)/,
+      idleRelay: true,
     });
-    for (const c of cyc.cycles) {
-      const lotId = push({
-        id: `cyc:${c.version}`,
-        parent: relayId,
-        role: 'job',
-        kind: 'cycle',
-        label: c.label,
-        sub: c.sub,
-        state: c.state,
-        startedAt: c.since,
-        endedAt: c.state === 'done' ? c.since : null,
+  }
+  for (const { cyc, relayId: relayNodeId, relayLabel, relayUnit, cmd, idleRelay } of cycleFamilies) {
+    if (cyc.relay && (cyc.cycles.length || cyc.relay.noteIsError || idleRelay)) {
+      const relayPids: number[] = [];
+      for (const p of procs.values()) {
+        if (placed.has(p.pid) || !cmd.test(p.cmd)) continue;
+        if (unitOfPid(p.pid) === `${relayUnit}.service`) relayPids.push(p.pid);
+      }
+      const list = procsOf(relayPids);
+      const idle = !cyc.cycles.length && !cyc.relay.noteIsError && !list.length;
+      const relayId = push({
+        id: relayNodeId,
+        parent: 'gw',
+        role: 'infra',
+        kind: 'service',
+        label: relayLabel,
+        sub: cyc.relay.sub,
+        state: idle ? 'idle' : cyc.relay.state,
+        startedAt: cyc.relay.last,
+        endedAt: null,
         model: null,
         effort: null,
-        activity: c.activity ? { type: 'job', text: c.activity } : NONE,
+        activity: list.length ? { type: 'command', text: REDACT ? null : list[0].cmd.slice(0, CMD_MAX) } : NONE,
         usage: null,
         turnUsage: null,
-        res: ZERO_RES,
-        procs: [],
-        facts: c.facts,
-        note: c.note,
-        noteIsError: c.noteIsError,
-        progress: c.progress,
+        res: resOf(list),
+        procs: list,
+        facts: cyc.relay.facts,
+        note: cyc.relay.note,
+        noteIsError: cyc.relay.noteIsError,
       });
-      for (const r of c.runs) {
-        push({
-          id: `${lotId}:${r.key}`,
-          parent: lotId,
+      for (const c of cyc.cycles) {
+        const lotId = push({
+          id: `cyc:${c.version}`,
+          parent: relayId,
           role: 'job',
-          kind: 'ci',
-          label: r.label,
-          sub: r.note || null,
-          state: r.state,
-          startedAt: r.startedAt,
-          endedAt: null,
+          kind: 'cycle',
+          label: c.label,
+          sub: c.sub,
+          state: c.state,
+          startedAt: c.since,
+          endedAt: c.state === 'done' || c.state === 'killed' ? c.since : null,
           model: null,
           effort: null,
-          activity: NONE,
+          activity: c.activity ? { type: 'job', text: c.activity } : NONE,
           usage: null,
           turnUsage: null,
           res: ZERO_RES,
           procs: [],
-          facts: r.facts,
-          note: null,
+          facts: c.facts,
+          note: c.note,
+          noteIsError: c.noteIsError,
+          progress: c.progress,
         });
+        for (const r of c.runs) {
+          push({
+            id: `${lotId}:${r.key}`,
+            parent: lotId,
+            role: 'job',
+            kind: 'ci',
+            label: r.label,
+            sub: r.note || null,
+            state: r.state,
+            startedAt: r.startedAt,
+            endedAt: null,
+            model: null,
+            effort: null,
+            activity: NONE,
+            usage: null,
+            turnUsage: null,
+            res: ZERO_RES,
+            procs: [],
+            facts: r.facts,
+            note: null,
+          });
+        }
       }
     }
   }
