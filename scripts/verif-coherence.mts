@@ -31,6 +31,7 @@ Object.assign(process.env, {
   MONITOR_STATE_DIR: path.join(TMP, 'state'),
   CLAUDE_CONFIG_DIR: path.join(TMP, 'claude'),
   CYCLE_LOT_CYCLES_DIR: path.join(TMP, 'cycles'),
+  CYCLE_MOBILE_CYCLES_DIR: '',
   MONITOR_CI_STATE_DIR: path.join(TMP, 'ci'),
   MONITOR_CI_UNIT_RE: '^aucun-runner-dans-la-fixture$',
   MONITOR_CI_GITHUB_REPOS: '',
