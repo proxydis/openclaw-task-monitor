@@ -393,8 +393,8 @@ const EN: Record<string, string> = {
   'graph.f.relayLots': 'Batches followed',
   'graph.f.relayError': 'Error',
   // cycle de lot mobile (`cycle-mobile`)
-  'graph.cycle.relayMobile': 'Mobile batch cycle relay',
-  'graph.cycle.lotMobile': 'Mobile batch {v} cycle',
+  'graph.cycle.relayMobile': 'Mobile cycle relay',
+  'graph.cycle.lotMobile': 'Mobile batch {v}',
   'graph.cycle.subDoneMobile': 'delivered and validated on the iPad',
   'graph.cycle.subAbandoned': 'abandoned by a human decision',
   'graph.cycle.subQuota': 'Claude quota pause · back to {step} ({agent}) at the announced time',
@@ -974,8 +974,8 @@ const FR: Record<string, string> = {
   'graph.f.relayLots': 'Lots suivis',
   'graph.f.relayError': 'Erreur',
   // cycle de lot mobile (`cycle-mobile`)
-  'graph.cycle.relayMobile': 'Relais du cycle de lot mobile',
-  'graph.cycle.lotMobile': 'Cycle du lot mobile {v}',
+  'graph.cycle.relayMobile': 'Relais cycle mobile',
+  'graph.cycle.lotMobile': 'Lot mobile {v}',
   'graph.cycle.subDoneMobile': "livré et validé sur l'iPad",
   'graph.cycle.subAbandoned': 'abandonné sur décision humaine',
   'graph.cycle.subQuota': "pause-quota Claude · retour à {step} ({agent}) à l'heure annoncée",

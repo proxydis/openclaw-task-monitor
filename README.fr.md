@@ -346,9 +346,9 @@ fait aucun appel réseau. `node scripts/verif-cycle-lot.mts` vérifie la lecture
 
 Les lots mobiles (`M<x.y.z>`, voies iOS / commun / Android) suivent leur propre cycle,
 `cycle-mobile`, avec son relais et ses étapes. Une fois `CYCLE_MOBILE_CYCLES_DIR` posée, la vue
-Graph les montre comme les lots web : un nœud « Relais du cycle de lot mobile » sous la gateway (en
+Graph les montre comme les lots web : un nœud « Relais cycle mobile » sous la gateway (en
 échec quand son pouls a plus de 6 min ; gardé dans la vue complète même sans lot, *au repos*), et
-un nœud par lot (« Cycle du lot mobile M0.2.0 ») : étape, main, aller-retours (sur 5), PR du lot et
+un nœud par lot (« Lot mobile M0.2.0 ») : étape, main, aller-retours (sur 5), PR du lot et
 de livraison, réveils, note d'arrêt. Un lot livré ou abandonné reste visible 24 h.
 
 - **Étapes où personne n'agit** (main au relais) : `ci-pr`, `ci-release`, `ci-livraison`,

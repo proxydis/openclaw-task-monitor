@@ -336,9 +336,9 @@ no network call. `node scripts/verif-cycle-lot.mts` checks the reading offline.
 
 Mobile batches (`M<x.y.z>`, iOS / shared / Android lanes) follow their own cycle, `cycle-mobile`,
 with its own relay and steps. Once `CYCLE_MOBILE_CYCLES_DIR` is set, the Graph view shows them
-the same way as web batches: a “Mobile batch cycle relay” node under the gateway (failed when its
+the same way as web batches: a “Mobile cycle relay” node under the gateway (failed when its
 heartbeat is older than 6 minutes; kept in the full view even without a batch, *idle*), and one
-node per batch (“Mobile batch M0.2.0 cycle”) with its step, hand, review rounds (out of 5), batch
+node per batch (“Mobile batch M0.2.0”) with its step, hand, review rounds (out of 5), batch
 and delivery PRs, wake-ups and stop note. A delivered or abandoned batch stays visible 24 h.
 
 - **Steps where nobody acts** (the hand is on the relay): `ci-pr`, `ci-release`, `ci-livraison`,
