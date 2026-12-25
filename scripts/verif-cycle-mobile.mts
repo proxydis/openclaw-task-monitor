@@ -171,6 +171,46 @@ for (const [etape, tour] of [
   });
 }
 
+// une fixture par situation : le mobile doit rendre la jauge et les faits « cartes » du web, au champ près
+const CARTES = ['graph.f.cycleCards', 'graph.f.cycleCardsLists', 'graph.f.cycleCardsAt', 'graph.f.cycleCardsError'];
+const cartesDe = (v: CycleView) => ({ progress: v.progress, facts: v.facts.filter((f) => CARTES.includes(f.k)) });
+const AVANCEMENT = {
+  heure: iso(2),
+  faites: 3,
+  total: 5,
+  par_liste: { 'Work in progress': 2, 'Waiting for review': 2, Finished: 1 },
+  cartes: { '1': 'waiting', '2': 'waiting', '3': 'finished', '4': 'wip', '5': 'wip', '6': 'canceled' },
+};
+
+check('avancement : jauge faites/total, compte par liste, heure de lecture', () => {
+  const v = cycleMobileView({ ...base, etape: 'dev', tour: 'dev', avancement: AVANCEMENT }, NOW)!;
+  assert.deepEqual(v.progress, { done: 3, total: 5 });
+  assert.deepEqual(fact(v, 'graph.f.cycleCards'), ['3/5']);
+  assert.deepEqual(fact(v, 'graph.f.cycleCardsLists'), ['Work in progress 2 · Waiting for review 2 · Finished 1']);
+  assert.deepEqual(fact(v, 'graph.f.cycleCardsAt'), [String(Date.parse(AVANCEMENT.heure))]);
+  assert.deepEqual(fact(v, 'graph.f.cycleCardsError'), []);
+  assert.equal(v.facts.find((f) => f.k === 'graph.f.cycleCardsAt')!.fmt, 'clock');
+});
+
+check('avancement : erreur Trello avec le dernier compte gardé, sans note d\'erreur ; tenu en arrêt et en pause', () => {
+  const panne = cycleMobileView({ ...base, etape: 'revue', tour: 'relecteur', avancement: { ...AVANCEMENT, erreur: 'Trello GET : timed out' } }, NOW)!;
+  assert.deepEqual(panne.progress, { done: 3, total: 5 });
+  assert.deepEqual(fact(panne, 'graph.f.cycleCardsError'), ['Trello GET : timed out']);
+  assert.equal(panne.noteIsError, false);
+  for (const etape of ['arret', 'pause-quota', 'ci-pr', 'livre']) {
+    assert.deepEqual(cycleMobileView({ ...base, etape, tour: null, avancement: AVANCEMENT }, NOW)!.progress, { done: 3, total: 5 }, etape);
+  }
+});
+
+check('avancement : même rendu que le web pour le même champ, y compris absent, nul, incohérent ou de mauvais type', () => {
+  for (const avancement of [undefined, null, 'x', [], AVANCEMENT, { ...AVANCEMENT, erreur: 'panne' }, { erreur: 'x' },
+    { faites: 0, total: 0 }, { faites: 5, total: 3 }, { faites: '3', total: 5 }, { faites: 1, total: 2, par_liste: { a: 'x', b: 0, c: 1 } }]) {
+    const e = { ...base, etape: 'dev', tour: 'dev', avancement };
+    const web = cartesDe(cycleView({ ...e, version: '1.0.0' }, NOW)!);
+    assert.deepEqual(cartesDe(cycleMobileView(e, NOW)!), web, JSON.stringify(avancement));
+  }
+});
+
 check('revue : bancs iPad des PR en parallèle (exigé, vert, hors périmètre, dérogation)', () => {
   const v = view({
     etape: 'revue',
@@ -609,6 +649,7 @@ try {
       tour: 'veille',
       prs_lot: [pr(11, 'ios', A, { ci: 'vert : run 7' })],
       banc: { prs: { '11': entreeBanc(11, 'ios', A, 'en-file') } },
+      avancement: AVANCEMENT,
     });
     ecrire(path.join(gm, 'M0.2.0', 'etat.essai.json'), { ...base, etape: 'livre' });
     ecrire(path.join(gw, '1.0.0', 'etat.json'), { version: '1.0.0', etape: 'dev', tour: 'dev', depuis: new Date(now - 60_000).toISOString() });
@@ -620,6 +661,8 @@ try {
     assert.equal(by('cyc:M0.2.0')?.parent, 'cyc:mobile:relais');
     assert.equal(by('cyc:M0.2.0')?.kind, 'cycle');
     assert.equal(key(by('cyc:M0.2.0')?.sub), 'graph.cycle.subWaitIpad');
+    assert.deepEqual(by('cyc:M0.2.0')?.progress, { done: 3, total: 5 });
+    assert.ok(!by('cyc:1.0.0')?.progress);
     assert.deepEqual(full.nodes.filter((n) => n.parent === 'cyc:M0.2.0').map((n) => [n.id, n.kind, n.state]), [
       ['cyc:M0.2.0:pr:11', 'ci', 'done'],
       ['cyc:M0.2.0:banc:11', 'ci', 'running'],
