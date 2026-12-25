@@ -2,6 +2,7 @@ import type { Msg, UnitState } from './types';
 import {
   arr,
   clock,
+  cycleProgress,
   ghUrl,
   nomAgent,
   num,
@@ -234,7 +235,7 @@ function mobileFacts(e: Obj, etape: string): CycleFact[] {
   // units des passes, des revues et de la compilation : `<agent>-<préfixe>-…` (ex. `m020` pour M0.2.0)
   if (str(e.prefixe)) facts.push({ k: 'graph.f.mobileUnits', v: `<agent>-${str(e.prefixe)}-…` });
 
-  // cartes : l'état mobile ne garde pas leur liste Trello, seulement le lot et les déplacements en retard
+  // cartes du lot (leur avancement : `cycleProgress`) et déplacements Trello en retard
   const cartes = arr(e.cartes);
   if (cartes.length) {
     facts.push({ k: 'graph.f.mobileCards', v: `${cartes.length} · ${cartes.map((c) => num(c.num) ?? '?').join(', ')}` });
@@ -411,11 +412,13 @@ export function cycleMobileView(etat: unknown, now: number): CycleView | null {
     noteIsError = true;
   }
 
+  const avancement = cycleProgress(e);
   const hand = etape === 'arret' ? 'humain' : tour === 'veille' ? 'relais' : tour ? nomAgent(tour) : '—';
   const facts: CycleFact[] = [
     { k: 'graph.f.cycleStep', v: etape },
     { k: 'graph.f.cycleHand', v: hand },
     ...(since !== null ? [{ k: 'graph.f.cycleSince', v: clock(since), fmt: 'clock' as const }] : []),
+    ...avancement.facts,
     { k: 'graph.f.cycleRounds', v: rounds },
   ];
   for (const p of arr(e.prs_lot)) {
@@ -460,7 +463,7 @@ export function cycleMobileView(etat: unknown, now: number): CycleView | null {
     noteIsError,
     facts,
     runs,
-    progress: null,
+    progress: avancement.progress,
   };
 }
 

@@ -155,8 +155,9 @@ function cycleRuns(e: Obj): CycleRun[] {
  * Avancement écrit par la veille à chaque passage : une carte est faite par le dev quand
  * `run-lot.sh` l'a passée en Waiting for review (sa passe est poussée), ou plus loin dans le cycle ;
  * annulée ou archivée, elle sort du total. Une lecture Trello ratée garde le dernier compte.
+ * Partagé avec le cycle mobile, dont le relais écrit `avancement` au même format.
  */
-function cycleProgress(e: Obj): { progress: CycleView['progress']; facts: CycleFact[] } {
+export function cycleProgress(e: Obj): { progress: CycleView['progress']; facts: CycleFact[] } {
   const av = obj(e.avancement);
   const total = num(av.total);
   const done = num(av.faites);
