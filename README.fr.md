@@ -365,8 +365,11 @@ de livraison, réveils, note d'arrêt. Un lot livré ou abandonné reste visible
   interventions et réglages ouverts, rouges de CI de suite, voies, préfixe des units.
 - Seul `M<x.y.z>/etat.json` est lu : `etat.essai.json` (mode essai), `etat.json.prec` et les
   dossiers qui ne sont pas des lots mobiles sont ignorés ; un état illisible garde sa dernière
-  lecture. L'état mobile ne garde pas la liste Trello de chaque carte : le nœud montre les cartes
-  du lot et les déplacements en retard, sans la jauge `faites/total`.
+  lecture.
+- **Avancement du lot** : même compte `faites/total`, même jauge et mêmes faits du panneau que pour un
+  lot web, lus dans le champ `avancement` que le relais mobile écrit à chaque passage (aussi pendant
+  `arret` et `pause-quota`) ; pas de jauge tant que l'état n'a pas ce champ. Le panneau montre aussi
+  les cartes du lot et les déplacements en retard.
 
 Exemple de drop-in (`~/.config/systemd/user/openclaw-monitor.service.d/85-cycle-mobile.conf`), puis
 `systemctl --user daemon-reload && systemctl --user restart openclaw-monitor.service` :

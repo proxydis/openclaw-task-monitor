@@ -354,9 +354,11 @@ and delivery PRs, wake-ups and stop note. A delivered or abandoned batch stays v
   notice and lifted threshold, quota pause with its resume time, stop step and reminders, open
   interventions and settings, red CI runs in a row, lanes, units prefix.
 - Only `M<x.y.z>/etat.json` is read: `etat.essai.json` (dry-run mode), `etat.json.prec` and folders
-  that are not mobile batches are ignored; an unreadable state keeps its last reading. The mobile
-  state does not record the Trello list of each card: the node shows the batch cards and pending
-  moves, without the `done/total` gauge.
+  that are not mobile batches are ignored; an unreadable state keeps its last reading.
+- **Batch progress**: same `done/total` count, gauge and panel facts as a web batch, read from the
+  `avancement` field that the mobile relay writes on each pass (also during `arret` and
+  `pause-quota`); no gauge as long as the state has no such field. The panel also lists the batch
+  cards and pending moves.
 
 Example drop-in (`~/.config/systemd/user/openclaw-monitor.service.d/85-cycle-mobile.conf`), then
 `systemctl --user daemon-reload && systemctl --user restart openclaw-monitor.service`:
