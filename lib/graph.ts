@@ -34,6 +34,20 @@ import {
   type LaneInfo,
   type ReelRun,
 } from './lot-chain';
+import {
+  mobileBranch,
+  mobileLaneKeys,
+  mobileLanes,
+  mobileLotArgs,
+  mobileMecaStep,
+  mobilePassLog,
+  mobileVoieName,
+  parseMobileConf,
+  parseMobileSteps,
+  parsePassLog,
+  type MobileLane,
+  type MobileMode,
+} from './lot-mobile';
 import { RELAY_UNIT, readCycles, type CycleRead } from './cycle-lot';
 import { MOBILE_RELAY_UNIT, readMobileCycles } from './cycle-mobile';
 import { childIndex, unitOfPid, type RawProc } from './procs';
@@ -249,7 +263,11 @@ type LotInfo = {
   finEnd: { ts: number | null; rc: number } | null;
   /** `REPO_BACK=/…/app-back` de `lot.conf` : colonne dépôt d'`etapes.txt` (`back`) → répertoire (`app-back`) */
   repoDirs: Map<string, string>;
+  /** lot mobile (`run-lot-mobile.sh`) : ses passes tournent chacune dans leur unit, hors de celle du lot */
+  mobile?: { lanes: Map<string, MobileLane>; passes: MobilePass[] };
 };
+/** Passe d'un lot mobile : unit transitoire à part, reconnue à sa ligne de commande. */
+type MobilePass = { unit: string | null; root: number; log: string; pids: number[] };
 
 const lotCache = new Map<string, { sig: string; info: LotInfo | null }>();
 
@@ -308,6 +326,83 @@ function readLot(lotDir: string, mode: string): LotInfo | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Voies d'un lot mobile (`lib/lot-mobile.ts`) dans la même forme que `readLot`. Relu à chaque passage : les
+ * voies dépendent aussi des dates des consignes et des journaux de passe, pas du seul journal de chaîne.
+ */
+function readMobileLot(lotDir: string, mode: MobileMode, since: number, allPasses: MobilePass[]): LotInfo | null {
+  const text = (file: string): string => {
+    try {
+      return fs.readFileSync(file, 'utf8');
+    } catch {
+      return '';
+    }
+  };
+  const tail = (file: string): string => {
+    try {
+      return readTailText(file, 400_000);
+    } catch {
+      return '';
+    }
+  };
+  const mtime = (file: string): number | null => {
+    try {
+      return fs.statSync(file).mtimeMs;
+    } catch {
+      return null;
+    }
+  };
+  const conf = parseMobileConf(text(path.join(lotDir, 'lot.conf')), lotDir, process.env);
+  if (!conf) return null;
+  const { prefix, logs, appliC } = conf;
+  const list = parseMobileSteps(text(path.join(lotDir, 'etapes.txt')));
+  const keys = mobileLaneKeys(list, mode, appliC);
+  const repo = path.basename(conf.repo);
+  const steps = new Map<string, LotStep>();
+  for (const [voie, key] of keys) {
+    const base = { phase: key, repo, branch: mobileBranch(prefix, mobileVoieName(voie, appliC)) };
+    if (mode === 'impl') {
+      for (const s of list) if (s.voie === voie) steps.set(s.id, { ...base, card: s.card, trello: conf.cards.get(s.card) ?? null });
+    } else steps.set(mode === 'pre' ? 'pre' : `FIN-${voie}`, { ...base, card: '-', trello: null });
+  }
+  const lanes = mobileLanes({
+    mode,
+    since,
+    prefix,
+    logs,
+    appliC,
+    steps: list,
+    ok: new Set(text(path.join(logs, `${prefix}-ok.txt`)).split('\n').filter(Boolean)),
+    chain: tail(path.join(logs, `${prefix}-${mode}-chain.log`)),
+    files: {
+      promptTs: (s) => mtime(path.join(logs, `${prefix}-${s}.prompt.md`)),
+      pass: (s) => parsePassLog(tail(path.join(logs, `${prefix}-${s}.log`))),
+      report: (f) => {
+        const ts = mtime(f);
+        const v = ts === null ? '' : (text(f).match(/^Verdict : (.*)$/m)?.[1] ?? '');
+        return ts === null ? null : { ts, verdict: v.replace(/\*\*/g, '').replace(/^ROUGE,\s*/, '').trim() };
+      },
+    },
+  });
+  // seules les passes de ce lot, dans une voie connue : les autres gardent leur nœud
+  const passes = allPasses.filter((p) => {
+    const step = path.dirname(p.log) === logs ? stepOfLog(p.log, prefix) : null;
+    return !!step && steps.has(baseStep(step, steps));
+  });
+  return {
+    prefix,
+    logs,
+    steps,
+    lanes,
+    trello: conf.cards,
+    ci: null,
+    finFiles: null,
+    finEnd: null,
+    repoDirs: new Map([[repo, conf.depot ?? repo]]),
+    mobile: { lanes, passes },
+  };
 }
 
 // ---------------------------------------------------------------- preuves en réel (run-reel.sh)
@@ -759,6 +854,87 @@ export function buildGraph(ctx: GraphCtx): GraphData {
     return out;
   };
 
+  /**
+   * Lots mobiles vivants, par job : relevés avant la boucle des agents, car l'unit d'une passe peut y passer
+   * avant celle de son lot. `mobileClaimed` : units de passe portées par une voie, donc sans nœud à part.
+   */
+  const mobileLots = new Map<string, LotInfo>();
+  const mobileClaimed = new Set<string>();
+  const scanMobileLots = (): void => {
+    const all: MobilePass[] = [];
+    for (const p of procs.values()) {
+      const log = p.cmd.includes('mobile-passe') ? mobilePassLog(p.cmd) : null;
+      if (log) all.push({ unit: launcherOf(p.pid).unit, root: p.pid, log, pids: [] });
+    }
+    const tasks = ctx.agents.flatMap((a) => a.sessions.flatMap((s) => s.tasks)).filter((t) => t.state === 'running' && t.id.startsWith('systemd:'));
+    const unitPids = new Map<string, number[]>([
+      ...(ctx.workUnits ?? []).map((u) => [u.unit, u.pids] as const),
+      ...tasks.map((t) => [t.id.slice('systemd:'.length), t.pids ?? []] as const),
+    ]);
+    for (const x of all) {
+      const pids = x.unit ? unitPids.get(x.unit) : undefined;
+      x.pids = pids?.includes(x.root) ? pids : freeSubtree(x.root, undefined, true);
+      if (!x.pids.length) x.pids = [x.root];
+    }
+    for (const t of tasks) {
+      // le lanceur se ré-exécute sous le nom `run-lot.sh(mobile)`, ses voies sont des sous-shells du même nom
+      const own = (t.pids ?? []).map((pid) => procs.get(pid)).filter((p): p is RawProc => !!p && !!mobileLotArgs(p.cmd));
+      const named = own.filter((p) => p.cmd.startsWith('run-lot.sh(mobile) '));
+      const shells = named.length ? named : own;
+      const main = shells.find((p) => !shells.some((q) => q.pid === p.ppid));
+      const args = main && mobileLotArgs(main.cmd);
+      if (!main || !args) continue;
+      let dir = path.resolve(metaOf(main.pid).cwd ?? '/', args.dir);
+      try {
+        dir = fs.realpathSync(dir);
+      } catch {
+        /* dossier disparu : la lecture rendra null */
+      }
+      const lot = readMobileLot(dir, args.mode, main.startedAt, all);
+      if (!lot) continue;
+      // une voie peut s'arrêter sans rien écrire à son nom (« ABANDON : aucun créneau… ») : quand il ne reste
+      // aucun sous-shell sans passe, les voies encore en attente sont arrêtées
+      const busy = (pid: number) => [...procs.values()].some((p) => p.ppid === pid && (/ --unit \S+-p-/.test(p.cmd) || mecaArgs(p.cmd)));
+      const idle = shells.filter((p) => p.ppid === main.pid && !busy(p.pid));
+      if (!idle.length && now - main.startedAt > 120_000) {
+        for (const x of lot.mobile!.lanes.values()) if (x.wait && !x.stopped) Object.assign(x, { stopped: true, waiting: false, wait: null });
+      }
+      mobileLots.set(t.id, lot);
+      for (const x of lot.mobile!.passes) if (x.unit) mobileClaimed.add(`systemd:${x.unit}`);
+    }
+  };
+
+  /** pids d'un lot mobile par voie : l'unit de chaque passe et le `systemd-run --wait` qui l'attend, chaque partie mécanique */
+  const mobileLanePids = (lot: LotInfo, pids: number[]): Map<string, number[]> => {
+    const { subtree } = unitTree(pids);
+    const taken = new Set<number>();
+    const out = new Map<string, number[]>();
+    const add = (lane: string | undefined, list: number[]) => lane && out.set(lane, [...(out.get(lane) ?? []), ...list]);
+    const laneOf = (step: string | null) => (step ? lot.steps.get(baseStep(step, lot.steps))?.phase : undefined);
+    for (const x of lot.mobile?.passes ?? []) {
+      const lane = laneOf(stepOfLog(x.log, lot.prefix));
+      add(lane, x.pids);
+      const name = x.unit?.replace(/\.service$/, '');
+      const client = name && pids.find((pid) => procs.get(pid)?.cmd.includes(` --unit ${name} `));
+      if (client) add(lane, subtree(client, taken));
+    }
+    for (const pid of pids) {
+      const meca = mecaArgs(procs.get(pid)?.cmd ?? '');
+      if (meca) add(laneOf(mobileMecaStep(meca.dir, lot.prefix)), subtree(pid, taken));
+    }
+    return out;
+  };
+
+  /** Sous-titre d'une voie mobile sans passe en cours : ce qu'elle attend, ou sa pause. */
+  const mobileWaitSub = (x: MobileLane | undefined): Msg | null => {
+    const step = x?.step ?? '?';
+    if (x?.quota) return { k: 'graph.lane.quota', p: { step } };
+    if (!x?.wait || x.stopped) return null;
+    if (x.wait.kind === 'memory') return { k: 'graph.lane.waitMemory', p: { step, free: x.wait.free, min: x.wait.min } };
+    if (x.wait.kind === 'step') return { k: 'graph.lane.waitStep', p: { step, after: x.wait.after } };
+    return { k: x.wait.kind === 'locks' ? 'graph.lane.waitLocks' : 'graph.lane.waitSlot', p: { step } };
+  };
+
   const laneNodes = (lot: LotInfo, pidsByPhase: Map<string, number[]>, t: TaskNode, parentId: string): void => {
     const unitUp = t.state === 'running';
     // CI GitHub : branches du lot (dépôt d'`etapes.txt` résolu par `lot.conf`, sinon par les runners) et PR de l'étape CI
@@ -787,6 +963,7 @@ export function buildGraph(ctx: GraphCtx): GraphData {
     }
     for (const ph of phases) {
       const info: LaneInfo | undefined = lot.lanes.get(ph);
+      const mob = lot.mobile?.lanes.get(ph);
       const lp = pidsByPhase.get(ph) ?? [];
       const list = procsOf(lp);
       const live = lp.length > 0;
@@ -801,7 +978,9 @@ export function buildGraph(ctx: GraphCtx): GraphData {
             ? 'failed'
             : 'done'
           : info?.stopped
-            ? 'failed'
+            ? mob?.quota
+              ? 'idle'
+              : 'failed'
             : unitUp
               ? 'running'
               : 'idle';
@@ -811,16 +990,17 @@ export function buildGraph(ctx: GraphCtx): GraphData {
       if (st) facts.push({ k: 'graph.f.repo', v: st.repo }, { k: 'graph.f.branch', v: st.branch });
       if (card) facts.push({ k: 'graph.f.card', v: card });
       if (st?.trello) facts.push({ k: 'graph.f.trello', v: `https://trello.com/c/${st.trello}` });
-      if (info) facts.push({ k: 'graph.f.stepsDone', v: String(info.okCount) });
+      if (info) facts.push({ k: 'graph.f.stepsDone', v: mob?.total != null ? `${info.okCount}/${mob.total}` : String(info.okCount) });
       if (info?.slot !== null && info?.slot !== undefined && running) facts.push({ k: 'graph.f.slot', v: String(info.slot) });
       if (info?.mode === 'meca') {
         if (info.mecaPass !== null) facts.push({ k: 'graph.f.mecaPass', v: `${info.mecaPass}${info.mecaLight ? ' (allégé)' : ''}` });
         if (info.mecaDir) facts.push({ k: 'graph.f.mecaLogs', v: info.mecaDir });
-      } else if (info?.step) {
+      } else if (info?.step && !mob?.wait) {
         facts.push({ k: 'graph.f.log', v: info.log ?? path.join(lot.logs, `${lot.prefix}-${info.step}.log`) });
       }
       if (info?.red?.report) facts.push({ k: 'graph.f.mecaReport', v: info.red.report });
       const claude = list.find((p) => isClaude(p.cmd));
+      for (const x of lot.mobile?.passes ?? []) if (x.unit && lp.includes(x.root)) facts.push({ k: 'graph.f.unit', v: x.unit });
       const what = st
         ? `${info?.step} — ${st.repo} · ${st.branch}${st.card !== '-' ? ` · carte ${st.card}` : ''}`
         : (info?.last ?? '');
@@ -843,7 +1023,7 @@ export function buildGraph(ctx: GraphCtx): GraphData {
         : (ci?.note ??
           (running && info?.red
             ? { k: 'graph.lane.mecaRed', p: { step: info.red.step, pass: info.red.pass ?? '?', verdict: info.red.verdict } }
-            : running && info?.error
+            : (running || mob) && info?.error
               ? info.error
               : null));
       const laneId = push({
@@ -858,11 +1038,12 @@ export function buildGraph(ctx: GraphCtx): GraphData {
           ? ci.sub
           : info?.finished && !live
             ? { k: 'graph.lane.done' }
-            : (stepSub ?? (info?.waiting && !live ? { k: 'graph.lane.waiting' } : what || null)),
+            : ((live ? null : mobileWaitSub(mob)) ?? stepSub ?? (info?.waiting && !live ? { k: 'graph.lane.waiting' } : what || null)),
         state: ci ? ci.state : state,
         startedAt: info?.firstTs ?? claude?.startedAt ?? list[0]?.startedAt ?? null,
         endedAt: live ? null : ci ? ci.endedAt : (info?.endTs ?? null),
-        model: null,
+        // le lanceur mobile passe le modèle sur la ligne de commande, `run-lot.sh` non
+        model: mob && claude ? modelOfCmd(claude.cmd) : null,
         effort: claude ? 'default' : null,
         effortSrc: claude ? 'default' : undefined,
         activity: what ? { type: 'job', text: REDACT ? null : what } : NONE,
@@ -873,7 +1054,7 @@ export function buildGraph(ctx: GraphCtx): GraphData {
         facts,
         note,
         // un rouge de la partie mécanique n'est pas un échec de voie tant que la phase n'a pas fini en échec
-        noteIsError: !!info?.failed || ci?.state === 'failed',
+        noteIsError: !!info?.failed || ci?.state === 'failed' || (!!mob && !!info?.stopped && !mob.quota),
       });
       if (ci && ciStep) ciPrNodes(ciStep, laneId);
     }
@@ -1183,8 +1364,8 @@ export function buildGraph(ctx: GraphCtx): GraphData {
     const kind: GraphKind = sysd ? 'systemd' : det ? 'detached' : 'cron';
     const live = t.state === 'running';
     const list0 = procsOf(t.pids ?? []);
-    const lot = sysd ? lotOfProcs(list0) : null;
-    const lanes = lot ? lanePids(lot, t.pids ?? []) : null;
+    const lot = sysd ? (mobileLots.get(t.id) ?? lotOfProcs(list0)) : null;
+    const lanes = lot ? (lot.mobile ? mobileLanePids : lanePids)(lot, t.pids ?? []) : null;
     const reel = sysd && !lot ? reelOf(t, t.pids ?? []) : null;
     const laneSet = new Set([...(lanes?.values() ?? []), ...(reel?.passPids.values() ?? [])].flat());
     let list = laneSet.size ? list0.filter((p) => !laneSet.has(p.pid)) : list0;
@@ -1247,7 +1428,8 @@ export function buildGraph(ctx: GraphCtx): GraphData {
       effort: claude ? (effortOfCmd(claude.cmd) ?? 'default') : null,
       effortSrc: claude && !effortOfCmd(claude.cmd) ? 'default' : undefined,
       activity: activityOfTask(t, kind === 'cron' ? 'job' : 'command'),
-      usage: live ? jobTokens(t.pids ?? [], procs, now) : null,
+      // les passes d'un lot mobile sont hors de l'unit du lot : leurs jetons comptent quand même dans le job
+      usage: live ? jobTokens([...(t.pids ?? []), ...(lot?.mobile?.passes ?? []).flatMap((x) => x.pids)], procs, now) : null,
       turnUsage: null,
       res: live ? resOf(list) : ZERO_RES,
       procs: list,
@@ -1309,6 +1491,7 @@ export function buildGraph(ctx: GraphCtx): GraphData {
     looseByAgent.set(r.agentId, arr);
   }
 
+  scanMobileLots();
   for (const a of ctx.agents) {
     const agentId = `a:${a.id}`;
     const live = ctx.runtimes.filter((r) => r.agentId === a.id);
@@ -1373,6 +1556,7 @@ export function buildGraph(ctx: GraphCtx): GraphData {
         // les tâches orphelines terminées (des centaines d'échecs et de succès passés) restent
         // dans l'arbre ; le graphe garde les jobs, les crons déclarés et tout ce qui tourne
         for (const t of s.tasks) {
+          if (mobileClaimed.has(t.id)) continue; // passe d'un lot mobile : rangée dans sa voie
           if (t.state === 'running' || /^(systemd|detached|cron):/.test(t.id)) jobNode(t, a);
         }
         continue;
