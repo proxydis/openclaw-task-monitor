@@ -191,6 +191,24 @@ rattacher au moins l'agent. Le reste du sous-arbre de la gateway est comptabilis
 
 `node scripts/essai-voies.mts` rejoue hors serveur de vrais journaux de chaîne et des journaux factices.
 
+### Voies d'un lot mobile (`run-lot-mobile.sh`)
+
+Un lot mobile a les mêmes nœuds de voie sous l'unité de son `run-lot-mobile.sh <dossier>
+pre|impl|fin`, au nom de l'application : `ios`, `commun`, `android` (`PRE`, puis `FIN-ios`… dans les
+autres modes). Une reprise du lot (`m010r1`) a ses propres voies, à côté du premier lancement.
+
+- Chaque passe tourne dans **sa propre** unité systemd ; cette unité et ses process sont montrés dans
+  la voie, pas comme un job à part. Une passe dont le lot est inconnu garde son nœud.
+- Le lanceur n'écrit ni marqueur de voie ni ligne de début d'étape. L'étape en cours est la première
+  de la voie absente de `<PREFIX>-ok.txt` ; son avancement vient de la date de sa consigne, de la
+  ligne `=== début` de son journal et du journal de chaîne.
+- Une voie en attente dit ce qu'elle attend : un créneau Claude, de la mémoire, une autre étape
+  (`apres=`), ou les verrous de la machine pour la partie mécanique. Une limite d'usage de Claude
+  montre la voie en pause, pas en échec.
+- « Étapes terminées » compte tous les lancements du dossier (`34/36`) : une relance ne les rejoue pas.
+
+`node scripts/verif-lot-mobile.mts` vérifie ces voies hors serveur.
+
 ### Jobs CI du mini PC (runners auto-hébergés)
 
 Quand les runners GitHub Actions d'un lot tournent sur la machine (unités utilisateur

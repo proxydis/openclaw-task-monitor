@@ -187,6 +187,23 @@ attach the agent. The rest of the gateway subtree is accounted as “gateway”,
 
 `node scripts/essai-voies.mts` replays real and synthetic chain logs offline.
 
+### Mobile batch lanes (`run-lot-mobile.sh`)
+
+A mobile batch gets the same lane nodes under the unit of its `run-lot-mobile.sh <dir>
+pre|impl|fin`, named after the application: `ios`, `commun`, `android` (`PRE`, then `FIN-ios`… in
+the other modes). A rerun of the batch (`m010r1`) has its own lanes next to the first run.
+
+- Each pass runs in its **own** systemd unit; that unit and its processes are shown in the lane, not
+  as a separate job. A pass whose batch is unknown keeps its own node.
+- The launcher writes no lane marker and no “step started” line. The current step is the first one of
+  the lane missing from `<PREFIX>-ok.txt`; its progress comes from the date of its prompt file, the
+  `=== début` line of its log and the chain log.
+- A waiting lane says what it waits for: a Claude slot, memory, another step (`apres=`), or the
+  machine locks of the mechanical part. A Claude usage limit shows the lane paused, not failed.
+- “Steps done” counts every run of the batch folder (`34/36`), since a rerun skips them.
+
+`node scripts/verif-lot-mobile.mts` checks these lanes offline.
+
 ### Local CI jobs (self-hosted runners)
 
 When the GitHub Actions runners of a batch run on this machine (`gh-runner-*.service` user
