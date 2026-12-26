@@ -31,7 +31,7 @@ const POULS_MAX_MS = 6 * 60_000;
 const ATTENTES = new Set(['deploiement-revue', 'ci-release', 'ci-livraison', 'deploiement']);
 
 /** Nom affiché d'un agent : son identifiant OpenClaw, capitalisé (`dev` → `Dev`). */
-const nomAgent = (id: string): string => (id ? id.charAt(0).toUpperCase() + id.slice(1) : '—');
+export const nomAgent = (id: string): string => (id ? id.charAt(0).toUpperCase() + id.slice(1) : '—');
 
 export type CycleFact = { k: string; v: string; fmt?: 'clock' };
 
@@ -73,25 +73,27 @@ export type RelayView = {
   facts: CycleFact[];
 };
 
-type Obj = Record<string, unknown>;
-const obj = (v: unknown): Obj => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Obj) : {});
-const arr = (v: unknown): Obj[] => (Array.isArray(v) ? v.map(obj) : []);
-const str = (v: unknown): string => (typeof v === 'string' ? v : '');
-const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
-const tsOf = (v: unknown): number | null => {
+// Lecteurs tolérants, partagés avec `cycle-mobile.ts` : un champ absent ou de mauvais type donne une
+// valeur vide, jamais une exception.
+export type Obj = Record<string, unknown>;
+export const obj = (v: unknown): Obj => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Obj) : {});
+export const arr = (v: unknown): Obj[] => (Array.isArray(v) ? v.map(obj) : []);
+export const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+export const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+export const tsOf = (v: unknown): number | null => {
   const t = typeof v === 'string' ? Date.parse(v) : NaN;
   return Number.isFinite(t) ? t : null;
 };
-const ghUrl = (v: unknown): string | null => (typeof v === 'string' && /^https:\/\/github\.com\/[^\s"<>]+$/.test(v) ? v : null);
-const short = (sha: unknown): string => str(sha).slice(0, 7);
-const clock = (t: number | null): string => (t === null ? '' : String(t));
-const base = (p: unknown): string => str(p).split('/').filter(Boolean).at(-1) ?? '';
+export const ghUrl = (v: unknown): string | null => (typeof v === 'string' && /^https:\/\/github\.com\/[^\s"<>]+$/.test(v) ? v : null);
+export const short = (sha: unknown): string => str(sha).slice(0, 7);
+export const clock = (t: number | null): string => (t === null ? '' : String(t));
+export const base = (p: unknown): string => str(p).split('/').filter(Boolean).at(-1) ?? '';
 
 /** Rouges de CI de suite à partir desquels le relais exige un diagnostic écrit du dev avant toute relance. */
 const DIAGNOSTIC_CI_ROUGES = 3;
 
 /** Verdict de la veille (`bilan_run`) → état d'un nœud. */
-function runState(verdict: string): UnitState {
+export function runState(verdict: string): UnitState {
   if (verdict === 'en cours') return 'running';
   if (verdict === 'vert') return 'done';
   if (verdict === 'rouge') return 'failed';
@@ -153,8 +155,9 @@ function cycleRuns(e: Obj): CycleRun[] {
  * Avancement écrit par la veille à chaque passage : une carte est faite par le dev quand
  * `run-lot.sh` l'a passée en Waiting for review (sa passe est poussée), ou plus loin dans le cycle ;
  * annulée ou archivée, elle sort du total. Une lecture Trello ratée garde le dernier compte.
+ * Partagé avec le cycle mobile, dont le relais écrit `avancement` au même format.
  */
-function cycleProgress(e: Obj): { progress: CycleView['progress']; facts: CycleFact[] } {
+export function cycleProgress(e: Obj): { progress: CycleView['progress']; facts: CycleFact[] } {
   const av = obj(e.avancement);
   const total = num(av.total);
   const done = num(av.faites);
@@ -319,8 +322,11 @@ export function cycleView(etat: unknown, now: number): CycleView | null {
   };
 }
 
-/** Vue du relais à partir de son pouls ; `null` si le relais n'a jamais tourné. */
-export function relayView(pouls: unknown, visibleCycles: number, now: number): RelayView | null {
+/**
+ * Vue du relais à partir de son pouls ; `null` si le relais n'a jamais tourné. `unit` : unit systemd du
+ * relais, sans suffixe (celle du cycle web par défaut ; le cycle mobile passe la sienne).
+ */
+export function relayView(pouls: unknown, visibleCycles: number, now: number, unit: string = RELAY_UNIT): RelayView | null {
   const p = obj(pouls);
   const last = tsOf(p.derniere);
   if (last === null) return null;
@@ -329,7 +335,7 @@ export function relayView(pouls: unknown, visibleCycles: number, now: number): R
   const facts: CycleFact[] = [
     { k: 'graph.f.relayLast', v: clock(last), fmt: 'clock' },
     { k: 'graph.f.relayLots', v: String(visibleCycles) },
-    { k: 'graph.f.unit', v: `${RELAY_UNIT}.timer` },
+    { k: 'graph.f.unit', v: `${unit}.timer` },
   ];
   for (const err of errors) facts.push({ k: 'graph.f.relayError', v: err });
   return {
@@ -337,7 +343,7 @@ export function relayView(pouls: unknown, visibleCycles: number, now: number): R
     last,
     sub: { k: 'graph.cycle.relaySub', p: { n: visibleCycles } },
     note: stale
-      ? { k: 'graph.cycle.relayStale', p: { min: Math.round((now - last) / 60_000), unit: `${RELAY_UNIT}.timer` } }
+      ? { k: 'graph.cycle.relayStale', p: { min: Math.round((now - last) / 60_000), unit: `${unit}.timer` } }
       : errors.length
         ? { k: 'graph.cycle.relayErrors', p: { n: errors.length } }
         : null,
@@ -367,13 +373,31 @@ function readJson(file: string): unknown {
   }
 }
 
-/** Lots à afficher (en cours, arrêtés, livrés depuis moins de 24 h) et relais. */
-export function readCycles(now: number): { relay: RelayView | null; cycles: CycleView[] } {
+/**
+ * Une famille de cycles (web, mobile) : dossier des états, unit du relais, vue d'un état. `isLot` écarte
+ * les dossiers qui ne sont pas des lots de la famille (le web n'en écarte aucun).
+ */
+export type CycleFamilySpec = {
+  dir: string;
+  relayUnit: string;
+  view: (etat: unknown, now: number) => CycleView | null;
+  isLot?: (name: string) => boolean;
+};
+
+export type CycleRead = { relay: RelayView | null; cycles: CycleView[] };
+
+/**
+ * Lots d'une famille à afficher (en cours, arrêtés, livrés depuis moins de 24 h) et son relais. Seul
+ * `<lot>/etat.json` est lu : `etat.essai.json` (mode essai) et `etat.json.prec` ne le sont jamais. Un
+ * `etat.json` illisible garde sa dernière lecture (`readJson`) ; une vue qui lève est écartée, sans casser
+ * les autres lots.
+ */
+export function readCycleDir(spec: CycleFamilySpec, now: number): CycleRead {
   let dirs: string[] = [];
   try {
     dirs = fs
-      .readdirSync(CYCLES_DIR, { withFileTypes: true })
-      .filter((d) => d.isDirectory())
+      .readdirSync(spec.dir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && (!spec.isLot || spec.isLot(d.name)))
       .map((d) => d.name)
       .sort();
   } catch {
@@ -381,9 +405,24 @@ export function readCycles(now: number): { relay: RelayView | null; cycles: Cycl
   }
   const cycles: CycleView[] = [];
   for (const d of dirs) {
-    const v = cycleView(readJson(path.join(CYCLES_DIR, d, 'etat.json')), now);
-    if (v) cycles.push({ ...v, facts: [...v.facts, { k: 'graph.f.cycleJournal', v: path.join(CYCLES_DIR, d, 'journal.log') }] });
+    let v: CycleView | null = null;
+    try {
+      v = spec.view(readJson(path.join(spec.dir, d, 'etat.json')), now);
+    } catch {
+      v = null;
+    }
+    if (v) cycles.push({ ...v, facts: [...v.facts, { k: 'graph.f.cycleJournal', v: path.join(spec.dir, d, 'journal.log') }] });
   }
-  const relay = relayView(readJson(path.join(CYCLES_DIR, '.veille.json')), cycles.length, now);
+  let relay: RelayView | null = null;
+  try {
+    relay = relayView(readJson(path.join(spec.dir, '.veille.json')), cycles.length, now, spec.relayUnit);
+  } catch {
+    relay = null;
+  }
   return { relay, cycles };
+}
+
+/** Lots du cycle web à afficher et relais. */
+export function readCycles(now: number): CycleRead {
+  return readCycleDir({ dir: CYCLES_DIR, relayUnit: RELAY_UNIT, view: cycleView }, now);
 }

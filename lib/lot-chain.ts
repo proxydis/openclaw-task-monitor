@@ -109,7 +109,7 @@ export function ciLaneOf(dir: string, finLanes: string[]): string | null {
   return finLanes.includes(`FIN-${short}`) ? `FIN-${short}` : (finLanes[0] ?? null);
 }
 
-const newLane = (ph: string): LaneInfo => ({
+export const newLane = (ph: string): LaneInfo => ({
   phase: ph,
   firstTs: null,
   stepTs: null,
