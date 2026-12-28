@@ -9,9 +9,8 @@
  *
  *  (a) chaque process d'agent CLI racine vivant (`claude`, `codex`, `gemini`) est dans les process
  *      d'un nœud de la vue active ;
- *  (b) chaque run GitHub en cours, ou échoué depuis moins de 24 h et dernier verdict de son couple
- *      (workflow, évènement, branche ; un run sauté ou annulé n'est pas un verdict), lu par `ci-github.ts`, a son nœud `ci:gh:<dépôt>:<id>` dans
- *      la vue active ;
+ *  (b) chaque run GitHub en cours ou en file, lu par `ci-github.ts`, a son nœud
+ *      `ci:gh:<dépôt>:<id>` dans la vue active (un run fini, échec compris, n'y est pas attendu) ;
  *  (c) chaque unité systemd utilisateur de travail en cours (transitoire : `systemd-run`) a un
  *      nœud dans la vue active (le sien, ou un nœud qui porte un de ses process).
  *
@@ -66,37 +65,19 @@ export type Coherence = {
 
 /** Un écart est signalé quand il dure plus de 2 passes. */
 export const MISSING_AFTER_PASSES = 3;
-/** Fenêtre des échecs GitHub qui doivent rester dans la vue active. */
-export const COH_FAILURE_MS = 24 * 3_600_000;
-
-const FAILED = new Set(['failure', 'timed_out', 'startup_failure']);
 
 /**
- * Runs GitHub qui doivent être dans la vue active : en cours (ou en file), ou échec de moins de
- * `COH_FAILURE_MS` qui est le dernier run fini non sauté de son couple (un succès plus récent de la
- * même branche le résout ; celui d'une autre branche, non).
+ * Runs GitHub qui doivent être dans la vue active : ceux qui ne sont pas finis (en cours ou en file).
+ * Un run fini, échec compris, n'est volontairement plus affiché : son absence n'est pas un écart.
  */
-export function expectedRuns(runs: CohRun[], now: number): CohRun[] {
-  const sorted = [...runs].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
-  const latest = new Set<string>();
-  const out: CohRun[] = [];
+export function expectedRuns(runs: CohRun[]): CohRun[] {
   const ids = new Set<string>();
-  for (const r of sorted) {
+  return runs.filter((r) => {
     const idk = `${r.repo}#${r.id}`;
-    if (ids.has(idk)) continue;
+    if (r.status === 'completed' || ids.has(idk)) return false;
     ids.add(idk);
-    if (r.status !== 'completed') {
-      out.push(r);
-      continue;
-    }
-    // sauté ou annulé : pas un verdict, ne résout pas un échec plus ancien du couple
-    if (r.conclusion === 'skipped' || r.conclusion === 'cancelled' || r.conclusion === 'stale') continue;
-    const couple = `${r.repo}\u0000${r.workflow}\u0000${r.event}\u0000${r.branch}`;
-    if (latest.has(couple)) continue;
-    latest.add(couple);
-    if (FAILED.has(r.conclusion ?? '') && now - (r.updatedAt ?? r.createdAt ?? 0) < COH_FAILURE_MS) out.push(r);
-  }
-  return out;
+    return true;
+  });
 }
 
 /** Écarts de ce passage, sans hystérésis. `active` : nœuds de la vue active (après filtrage). */
@@ -109,11 +90,10 @@ export function findGaps(reality: CohReality, active: CohNode[]): { gaps: Omit<C
     if (!shown.has(c.pid)) gaps.push({ kind: 'proc', id: `proc:${c.pid}`, label: c.label });
   }
   const ciChecked = reality.gh.state === 'ok' || (reality.gh.state === 'unavailable' && reality.gh.runs.length > 0);
-  const runs = ciChecked ? expectedRuns(reality.gh.runs, reality.now) : [];
+  const runs = ciChecked ? expectedRuns(reality.gh.runs) : [];
   for (const r of runs) {
     if (!ids.has(`ci:gh:${r.repo}:${r.id}`)) {
-      const what = r.status === 'completed' ? (r.conclusion ?? '?') : r.status;
-      gaps.push({ kind: 'ci', id: `ci:${r.repo}#${r.id}`, label: `${r.repo} · ${r.workflow} · ${r.branch} · ${what}` });
+      gaps.push({ kind: 'ci', id: `ci:${r.repo}#${r.id}`, label: `${r.repo} · ${r.workflow} · ${r.branch} · ${r.status}` });
     }
   }
   let units = 0;

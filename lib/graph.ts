@@ -15,7 +15,7 @@ import {
   type CiRunner,
   type CiStep,
 } from './ci-local';
-import { ciGithub, defaultRepos, extraRepos, ghJobView, ghRunView, isRepo, runActive, runFailed, runPinned, type GhRun, type GhTargets } from './ci-github';
+import { ciGithub, defaultRepos, extraRepos, ghJobView, ghRunView, isRepo, runActive, type GhRun, type GhTargets } from './ci-github';
 import { cliName, cliPrompt, cliService, compactDur, cwdLabel, launcherLabel, launcherOfCgroup, promptHead, topCliPids } from './cli-procs';
 import { checkCoherence, type CohReality } from './coherence';
 import type { WorkUnit } from './systemd-jobs';
@@ -1114,7 +1114,6 @@ export function buildGraph(ctx: GraphCtx): GraphData {
     const rv = ghRunView(run);
     // le rattachement ne conditionne jamais l'existence du nœud : sans lot, le nœud du dépôt
     const parent = ghLotParent(run) ?? ghRepoId(run.repo);
-    const pinned = runPinned(run, now);
     const short = shortRepo(run.repo);
     const target = run.prs.length ? run.prs.map((n) => `#${n}`).join(' ') : run.branch || '?';
     const facts: GraphNode['facts'] = [
@@ -1156,7 +1155,6 @@ export function buildGraph(ctx: GraphCtx): GraphData {
       facts,
       note: rv.red.length ? { k: 'graph.gh.run.red', p: { c: run.conclusion ?? '?', red: rv.red.join(', ') } } : null,
       noteIsError: rv.state === 'failed',
-      pinned,
     });
     for (const j of rv.shown) {
       const jv = ghJobView(j);
@@ -1188,8 +1186,6 @@ export function buildGraph(ctx: GraphCtx): GraphData {
         facts: jf,
         note: null,
         noteIsError: jv.state === 'failed',
-        // les jobs rouges d'un échec épinglé restent visibles avec lui dans la vue active
-        pinned: pinned && jv.state === 'failed',
       });
     }
   };
@@ -1578,17 +1574,17 @@ export function buildGraph(ctx: GraphCtx): GraphData {
   }
   for (const repo of [...new Set([...ghSnap.repos, ...ghFallback.keys()])].sort()) {
     const runs = ghFallback.get(repo) ?? [];
-    const active = runs.filter(runActive).length;
-    const failed = runs.filter(runFailed).length;
+    // les runs finis ne sont pas affichés (`ciShown`) : ni compte ni heure de lancement tirés d'eux
+    const active = runs.filter(runActive);
     push({
       id: ghRepoId(repo),
       parent: 'gw',
       role: 'infra',
       kind: 'ci',
       label: { k: 'graph.gh.repo', p: { repo: shortRepo(repo) } },
-      sub: { k: 'graph.gh.repoSub', p: { n: runs.length, active, failed } },
-      state: active ? 'running' : runs.some((r) => runFailed(r) && runPinned(r, now)) ? 'failed' : 'idle',
-      startedAt: runs.reduce<number | null>((m, r) => (r.createdAt !== null && (m === null || r.createdAt < m) ? r.createdAt : m), null),
+      sub: { k: 'graph.gh.repoSub', p: { n: active.length } },
+      state: active.length ? 'running' : 'idle',
+      startedAt: active.reduce<number | null>((m, r) => (r.createdAt !== null && (m === null || r.createdAt < m) ? r.createdAt : m), null),
       endedAt: null,
       model: null,
       effort: null,
@@ -1881,8 +1877,20 @@ function clipMsg(m: Msg | null): Msg | null {
 }
 
 /**
+ * États d'un nœud de CI qui reste affiché : `running` (en cours ; un run ou un job GitHub en file,
+ * une PR qui attend son verdict et un banc en file y sont aussi) et `scheduled` (run attendu par un
+ * lot, pas encore créé). Les autres (`done`, `failed`, `killed`, `idle`, `paused`, `unknown`) disent
+ * une CI finie ou sans travail.
+ */
+const CI_SHOWN: ReadonlySet<GraphNode['state']> = new Set(['running', 'scheduled']);
+
+/** Faux pour un nœud de CI ni en cours ni en attente ; les autres natures ne sont pas concernées. */
+export const ciShown = (n: Pick<GraphNode, 'kind' | 'state'>): boolean => n.kind !== 'ci' || CI_SHOWN.has(n.state);
+
+/**
  * Réduit le graphe à ce qui tourne (`inactive` faux), ancêtres compris pour que chaque
- * nœud garde sa lignée. Avec `inactive`, tout reste ; les textes longs des unités au repos
+ * nœud garde sa lignée. Dans les deux vues, un nœud de CI ni en cours ni en attente (`ciShown`)
+ * ne reste que s'il porte un descendant affiché. Avec `inactive`, tout le reste est gardé ; les textes longs des unités au repos
  * sont tronqués : le flux est rafraîchi toutes les 2 s, inutile d'y rejouer 4 000
  * caractères de prompt par session terminée.
  */
@@ -1890,7 +1898,7 @@ export function filterGraph(g: GraphData, inactive: boolean): GraphData {
   const byId = new Map(g.nodes.map((n) => [n.id, n]));
   const keep = new Set<string>(['gw']);
   for (const n of g.nodes) {
-    if (!inactive && n.state !== 'running' && !n.pinned) continue;
+    if (!ciShown(n) || (!inactive && n.state !== 'running')) continue;
     for (let cur: GraphNode | undefined = n; cur && !keep.has(cur.id); cur = cur.parent ? byId.get(cur.parent) : undefined) {
       keep.add(cur.id);
     }

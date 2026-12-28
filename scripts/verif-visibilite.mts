@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
  *
  * Lit `http://127.0.0.1:${PORT:-3200}/api/graph?inactive=1` et le champ `coherence` calculé par le
  * monitor à chaque passage (`lib/coherence.ts`) : chaque agent CLI vivant, chaque run GitHub en
- * cours ou en échec récent, chaque unité `systemd-run` en cours a-t-il un nœud dans la vue active ?
+ * cours ou en file, chaque unité `systemd-run` en cours a-t-il un nœud dans la vue active ?
  *
  *   node scripts/verif-visibilite.mts            # sortie 0 si tout est visible, 1 sinon
  *   node scripts/verif-visibilite.mts --log      # en plus, un écart est écrit dans le journal
@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 
 type Item = { kind: string; id: string; label: string | null; passes: number };
 type Graph = {
-  nodes?: { id: string; kind: string; state: string; pinned?: boolean }[];
+  nodes?: { id: string; kind: string; state: string }[];
   ciGithub?: { state: string; error: string | null };
   coherence?: { ok: boolean; missing: Item[]; pending: Item[]; checked: { procs: number; ci: number; units: number }; ciChecked: boolean };
 };
@@ -47,7 +47,7 @@ export async function verify(url: string): Promise<{ ok: boolean; message: strin
   const nodes = g.nodes ?? [];
   const runs = nodes.filter((n) => /^ci:gh:[^:]+:\d+$/.test(n.id)).length;
   const clis = nodes.filter((n) => n.kind === 'cli').length;
-  const ci = c.ciChecked ? `${c.checked.ci} runs GitHub en cours ou en échec < 24 h` : `CI GitHub non vérifiée (${g.ciGithub?.state ?? '?'}${g.ciGithub?.error ? ` : ${g.ciGithub.error}` : ''})`;
+  const ci = c.ciChecked ? `${c.checked.ci} runs GitHub en cours ou en file` : `CI GitHub non vérifiée (${g.ciGithub?.state ?? '?'}${g.ciGithub?.error ? ` : ${g.ciGithub.error}` : ''})`;
   const scope = `${c.checked.procs} agents CLI vivants, ${ci}, ${c.checked.units} unités systemd-run vérifiés ; graphe : ${nodes.length} nœuds, ${runs} runs GitHub, ${clis} nœuds d'agent CLI`;
   if (c.ok) {
     const pend = c.pending.length ? ` (${c.pending.length} écart(s) de moins de 3 passes en observation)` : '';
@@ -69,7 +69,7 @@ function journal(message: string): void {
  * sert un graphe cohérent, un graphe en défaut, un graphe sans `coherence` et une erreur 500.
  */
 async function selfTest(): Promise<void> {
-  const base = { nodes: [{ id: 'gw', kind: 'gateway', state: 'running' }, { id: 'ci:gh:o/r:1', kind: 'ci', state: 'failed', pinned: true }, { id: 'cli:9', kind: 'cli', state: 'running' }] };
+  const base = { nodes: [{ id: 'gw', kind: 'gateway', state: 'running' }, { id: 'ci:gh:o/r:1', kind: 'ci', state: 'running' }, { id: 'cli:9', kind: 'cli', state: 'running' }] };
   const coh = { pending: [], checked: { procs: 1, ci: 1, units: 0 }, ciChecked: true };
   const bodies: Record<string, unknown> = {
     '/ok': { ...base, coherence: { ...coh, ok: true, missing: [] } },

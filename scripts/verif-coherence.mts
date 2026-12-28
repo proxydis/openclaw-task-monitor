@@ -11,8 +11,8 @@ import { fileURLToPath } from 'node:url';
  *
  *  - `lib/cli-procs.ts` (agents CLI racines, prompt, lanceur) et `lib/coherence.ts` (contrôle pur) ;
  *  - un scénario « sans lot » passé dans `buildGraph` : aucun process `run-lot.sh`, aucune branche
- *    suivie, runs GitHub fictifs (`fixtures/visibilite-sans-lot`), 4 process `claude` dont un
- *    `--print` lancé par le job systemd `lot-demo-mobile`. La CI doit apparaître, les process
+ *    suivie, runs GitHub fictifs (`fixtures/visibilite-sans-lot`, plus un run en cours), 4 process `claude` dont un
+ *    `--print` lancé par le job systemd `lot-demo-mobile`. La CI en cours doit apparaître, les process
  *    aussi, la cohérence doit être bonne ;
  *  - les variantes où un élément manque (régression : la lecture voit, le graphe ne montre pas) : le
  *    bandeau doit se déclencher
@@ -197,8 +197,25 @@ const fixtureGh = async (p: string): Promise<string> => {
   return fix(`${/status=failure/.test(m[3]) ? 'failures' : 'runs'}-${m[1]}.json`)!;
 };
 const shared = globalThis as typeof globalThis & { monitorCiGithub?: import('../lib/ci-github.ts').CiGithub };
-const realCi = cig.createCiGithub(fixtureGh);
-await realCi.want({ repos: [], optional: cig.defaultRepos(), branches: [], prs: [] }, NOW);
+const lu = cig.createCiGithub(fixtureGh);
+await lu.want({ repos: [], optional: cig.defaultRepos(), branches: [], prs: [] }, NOW);
+// les réponses figées n'ont que des runs finis : un run en cours s'y ajoute, seul attendu à l'affichage
+const EN_COURS: import('../lib/ci-github.ts').GhRun = {
+  ...lu.snapshot().runs.find((r) => r.id === 7000145)!,
+  id: 7000200,
+  status: 'in_progress',
+  conclusion: null,
+  createdAt: min(6),
+  updatedAt: min(1),
+  jobs: null,
+};
+const realCi: import('../lib/ci-github.ts').CiGithub = {
+  ...lu,
+  snapshot: () => {
+    const s = lu.snapshot();
+    return { ...s, runs: [EN_COURS, ...s.runs], fetched: [EN_COURS, ...s.fetched] };
+  },
+};
 shared.monitorCiGithub = realCi;
 
 /** `n` passes du graphe (le contrôle a une hystérésis de 2 passes) ; rend la dernière */
@@ -255,24 +272,18 @@ if (!REDACT_CHILD) {
   // ---------------------------------------------------------------- coherence.ts (pur)
   const run = (o: Partial<import('../lib/coherence.ts').CohRun>) => ({ id: 1, repo: 'o/r', workflow: 'CI', event: 'push', branch: 'main', status: 'completed', conclusion: 'success', createdAt: NOW - 3_600_000, updatedAt: NOW - 3_000_000, ...o });
 
-  await check('expectedRuns : en cours, échec < 24 h dernier de son couple ; succès, sauté, échec résolu ou ancien exclus', () => {
-    const e = cohm.expectedRuns(
-      [
-        run({ id: 1, status: 'in_progress', conclusion: null }),
-        run({ id: 2, conclusion: 'failure', branch: 'a' }),
-        run({ id: 3, conclusion: 'success', branch: 'b', createdAt: NOW - 60_000 }),
-        run({ id: 4, conclusion: 'failure', branch: 'c', createdAt: NOW - 7_200_000 }),
-        run({ id: 5, conclusion: 'success', branch: 'c', createdAt: NOW - 3_600_000 }),
-        run({ id: 6, conclusion: 'skipped', branch: 'd', createdAt: NOW - 60_000 }),
-        run({ id: 7, conclusion: 'timed_out', branch: 'd', createdAt: NOW - 7_200_000 }),
-        run({ id: 8, conclusion: 'failure', branch: 'e', createdAt: NOW - 30 * 3_600_000, updatedAt: NOW - 30 * 3_600_000 }),
-        // un échec suivi d'une annulation reste attendu
-        run({ id: 10, conclusion: 'cancelled', branch: 'f', createdAt: NOW - 60_000 }),
-        run({ id: 11, conclusion: 'failure', branch: 'f', createdAt: NOW - 7_200_000 }),
-      ],
-      NOW,
-    );
-    assert.deepEqual(e.map((r) => r.id).sort((a, b) => a - b), [1, 2, 7, 11]);
+  await check('expectedRuns : en cours ou en file seulement ; tout run fini exclu, échec récent compris', () => {
+    const e = cohm.expectedRuns([
+      run({ id: 1, status: 'in_progress', conclusion: null }),
+      run({ id: 1, status: 'in_progress', conclusion: null }),
+      run({ id: 2, status: 'queued', conclusion: null }),
+      run({ id: 3, status: 'waiting', conclusion: null }),
+      run({ id: 4, conclusion: 'failure', updatedAt: NOW - 60_000 }),
+      run({ id: 5, conclusion: 'success' }),
+      run({ id: 6, conclusion: 'cancelled' }),
+      run({ id: 7, conclusion: 'skipped' }),
+    ]);
+    assert.deepEqual(e.map((r) => r.id), [1, 2, 3]);
   });
 
   await check('checkCoherence : écart signalé après plus de 2 passes, oublié dès qu\'il se résout ; bandeau', () => {
@@ -316,36 +327,32 @@ const active = filterGraph(g, false);
 const inactive = filterGraph(g, true);
 
 if (!REDACT_CHILD) {
-  await check('scénario sans lot · CI : runs récents dans « inactifs », l\'échec « Tiles publish » dans la vue ACTIVE', () => {
+  await check('scénario sans lot · CI : le run en cours dans les deux vues, les runs finis dans aucune (échec « Tiles publish » compris)', () => {
     assert.ok(ghCalls <= cig.MAX_CALLS, `${ghCalls} appels gh`);
-    const want: [string, number][] = [
-      ['back', 7000130], // Back CI succès la veille à 19:59 (feat/lot-demo, dispatch)
-      ['back', 7000128], // Back CI succès la veille à 19:11 (PR)
-      ['back', 7000146], // Nightly backup succès à 08:07 (main)
-      ['front', 7000145], // Tiles publish ÉCHEC à 07:09 (workflow_dispatch, feat/lot-demo)
-      ['front', 7000142], // Front CI succès à 05:00
-      ['mobile', 7000138], // Mobile CI succès à 02:43
+    const finis: [string, number][] = [
+      ['back', 7000130],
+      ['back', 7000128],
+      ['back', 7000146],
+      ['front', 7000145], // Tiles publish ÉCHEC de moins de 24 h
+      ['front', 7000142],
+      ['mobile', 7000138],
     ];
-    for (const [r, id] of want) {
-      const n = byId(inactive, `ci:gh:acme/app-${r}:${id}`);
-      assert.ok(n, `${r} ${id} dans « inactifs »`);
-      // sans lot reconnu : sous le nœud stable du dépôt, lui-même sous la gateway
-      assert.equal(n!.parent, `ci:ghrepo:acme/app-${r}`);
-      assert.equal(byId(inactive, n!.parent!)?.parent, 'gw');
+    for (const [r, id] of finis) {
+      const nid = `ci:gh:acme/app-${r}:${id}`;
+      assert.ok(byId(g, nid), `${r} ${id} lu`);
+      for (const v of [active, inactive]) assert.ok(!byId(v, nid), `${r} ${id} affiché`);
     }
-    const pm = byId(active, 'ci:gh:acme/app-front:7000145');
-    assert.ok(pm, 'Tiles publish dans la vue active');
-    assert.equal(pm!.state, 'failed');
-    assert.ok(pm!.pinned);
-    assert.equal(key(pm!.label), 'graph.gh.run');
-    // son job rouge l'accompagne, les verts non
-    const jobs = active.nodes.filter((n) => n.parent === pm!.id);
-    assert.ok(jobs.length >= 1 && jobs.every((j) => j.state === 'failed'));
-    // les succès ne sont que dans « inactifs »
-    assert.ok(!byId(active, 'ci:gh:acme/app-front:7000142'));
-    assert.equal(key(byId(active, 'ci:ghrepo:acme/app-front')!.label), 'graph.gh.repo');
-    assert.ok(active.nodes.filter((n) => n.id.startsWith('ci:gh:')).length >= 1);
-    assert.ok(inactive.nodes.filter((n) => /^ci:gh:[^:]+:\d+$/.test(n.id)).length >= 6);
+    for (const v of [active, inactive]) {
+      // sans lot reconnu : sous le nœud stable du dépôt, lui-même sous la gateway
+      assert.equal(byId(v, 'ci:gh:acme/app-front:7000200')?.parent, 'ci:ghrepo:acme/app-front');
+      const repo = byId(v, 'ci:ghrepo:acme/app-front')!;
+      assert.equal(repo.parent, 'gw');
+      assert.equal(key(repo.label), 'graph.gh.repo');
+      // le compte du dépôt ne parle pas des runs masqués
+      assert.deepEqual(par(repo.sub), { n: 1 });
+      assert.equal(repo.startedAt, EN_COURS.createdAt);
+      assert.deepEqual(v.nodes.filter((n) => n.kind === 'ci').map((n) => n.id).sort(), ['ci:gh:acme/app-front:7000200', 'ci:ghrepo:acme/app-front']);
+    }
   });
 
   await check('scénario sans lot · process : les 4 claude dans la vue active, chacun dans un seul nœud, sans doublon', () => {
@@ -388,8 +395,8 @@ if (!REDACT_CHILD) {
     assert.equal(c.checked.procs, 4);
     assert.equal(c.checked.units, 2);
     assert.ok(c.ciChecked);
-    // l'échec « Tiles publish » et l'échec « Scheduled probe » de 12:36 la veille (< 24 h) : les deux doivent être visibles
-    assert.ok(c.checked.ci >= 1);
+    // seul le run en cours est attendu : les échecs récents, masqués, ne sont pas un écart
+    assert.equal(c.checked.ci, 1);
     assert.equal(active.coherence?.ok, true);
     assert.equal(cohm.coherenceBanner(active.coherence).level, 'ok');
   });
@@ -436,12 +443,12 @@ if (!REDACT_CHILD) {
     try {
       const g1 = passes(SCEN, 2);
       assert.ok(g1.coherence!.ok, 'pas encore au bout de 2 passes');
-      assert.ok(g1.coherence!.pending.some((m) => m.id === 'ci:acme/app-front#7000145'));
+      assert.ok(g1.coherence!.pending.some((m) => m.id === 'ci:acme/app-front#7000200'));
       const g3 = buildGraph(ctxOf(SCEN, NOW + 10_000));
       assert.ok(!g3.coherence!.ok);
       const b = cohm.coherenceBanner(filterGraph(g3, false).coherence);
       assert.equal(b.level, 'alert');
-      assert.ok(b.items.some((m) => m.id === 'ci:acme/app-front#7000145' && /Tiles publish/.test(m.label ?? '')));
+      assert.ok(b.items.some((m) => m.id === 'ci:acme/app-front#7000200' && /Tiles publish/.test(m.label ?? '')));
       assert.ok(b.items.every((m) => m.kind === 'ci'));
     } finally {
       shared.monitorCiGithub = realCi;
