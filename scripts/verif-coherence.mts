@@ -73,7 +73,7 @@ const MOBILE_PROMPT =
 const cg = (unit: string) => `0::/user.slice/user-1000.slice/user@1000.service/app.slice/${unit}`;
 type FP = { pid: number; ppid: number; cmd: string; started: number; cwd?: string; cgroup?: string };
 const FIX_PROCS: FP[] = [
-  // gateway et sa session OpenClaw (le `claude` est dans le sous-arbre de la gateway, comme en production)
+  // gateway et sa session OpenClaw : `collect` la rattache à son agent (cf. `verif-runtimes.mts`)
   { pid: P + 2000, ppid: 1, cmd: 'openclaw-gateway', started: min(900), cgroup: cg('openclaw-gateway.service') },
   { pid: P + 94315, ppid: P + 2000, cmd: '/usr/bin/node /home/user/openclaw/dist/cli-runner.js', started: min(4), cgroup: cg('openclaw-gateway.service') },
   {
@@ -166,7 +166,9 @@ const agent = (id: string, workspace: string, tasks: TaskNode[]): AgentNode => (
     : [],
 });
 
-type Scenario = { procs: FP[]; jobUnits: string[]; workUnits: string[] };
+type Scenario = { procs: FP[]; jobUnits: string[]; workUnits: string[]; absorbed?: boolean };
+/** session de la gateway ; `absorbed` : non reconnue, laissée dans les process de la gateway */
+const SESSION_PID = P + 94322;
 const SCEN: Scenario = { procs: FIX_PROCS, jobUnits: ['lot-demo-mobile.service', 'lot-demo-impl.service'], workUnits: ['lot-demo-mobile.service', 'lot-demo-impl.service'] };
 
 const ctxOf = (s: Scenario, now = NOW) => ({
@@ -176,10 +178,10 @@ const ctxOf = (s: Scenario, now = NOW) => ({
     agent('agent-a', WS, s.jobUnits.map((u) => sysTask(u, s.procs, Math.min(...s.procs.filter((p) => p.cgroup === cg(u)).map((p) => p.started))))),
   ],
   procs: toRaw(s.procs),
-  gateway: { pid: P + 2000, ownPids: s.procs.filter((p) => p.cgroup === cg('openclaw-gateway.service')).map((p) => p.pid), res: { cpuPct: 0, rssMb: 0, procs: 0 }, port: 18789, uptimeSec: 54_000 },
+  gateway: { pid: P + 2000, ownPids: s.procs.filter((p) => p.cgroup === cg('openclaw-gateway.service') && (s.absorbed || p.pid !== SESSION_PID)).map((p) => p.pid), res: { cpuPct: 0, rssMb: 0, procs: 0 }, port: 18789, uptimeSec: 54_000 },
   browserPids: [],
-  runtimes: [],
-  looseByAgent: new Map<string, number[]>(),
+  runtimes: s.absorbed ? [] : [{ pid: SESSION_PID, agentId: 'main', sessionKey: null, model: null, effort: 'high', cliSessionId: null, startedAt: min(4), pids: [SESSION_PID] }],
+  looseByAgent: new Map<string, number[]>(s.absorbed ? [] : [['main', [SESSION_PID]]]),
   workUnits: s.workUnits.map((u) => ({ unit: u, description: `[systemd-run] ${u}`, startedAt: min(60), pids: unitPids(s.procs, u) })),
   pidMeta: metaOf(s.procs),
 });
@@ -381,9 +383,10 @@ if (!REDACT_CHILD) {
       assert.equal(par(n.sub).dur, '40min');
     }
     assert.ok(byId(g, `cli:${P + 88768}`)!.procs.some((p) => p.pid === P + 88800));
-    // la session OpenClaw de la gateway reste dans la gateway : pas de second nœud
-    assert.ok(byId(g, 'gw')!.procs.some((p) => p.pid === P + 94322));
-    assert.ok(!byId(g, `cli:${P + 94322}`));
+    // la session OpenClaw est sous son agent : ni dans la gateway, ni dans un second nœud
+    assert.equal(byId(g, `r:${SESSION_PID}`)?.parent, 'a:main');
+    assert.ok(!byId(g, 'gw')!.procs.some((p) => p.pid === SESSION_PID));
+    assert.ok(!byId(g, `cli:${SESSION_PID}`));
   });
 
   await check('scénario sans lot · cohérence : ok, 4 process, 2 unités, runs GitHub vérifiés', () => {
@@ -473,6 +476,21 @@ if (!REDACT_CHILD) {
     assert.ok(!r.coherence.ok);
     assert.deepEqual(r.coherence.missing.map((m) => m.id), [`proc:${P + 88728}`]);
     assert.equal(cohm.coherenceBanner(r.coherence).n, 1);
+  });
+
+  await check('variante session absorbée par le nœud gateway → bandeau après 2 passes, résolu une fois rattachée', () => {
+    assert.ok(passes(SCEN, 1).coherence!.ok);
+    const s: Scenario = { ...SCEN, absorbed: true };
+    assert.ok(passes(s, 2).coherence!.ok, 'pas encore au bout de 2 passes');
+    const c = passes(s, 1).coherence!;
+    assert.ok(!c.ok);
+    assert.deepEqual(c.missing.map((m) => m.id), [`proc:${SESSION_PID}`]);
+    assert.match(c.missing[0].label ?? '', /→ gw/);
+    assert.ok(passes(SCEN, 1).coherence!.ok);
+    // un service ou le nœud « autres » cachent autant que la gateway
+    const reality = { now: NOW, cli: [{ pid: 10, label: 'claude' }], gh: { state: 'off' as const, runs: [] }, units: [] };
+    for (const id of ['gw', 'other', 'svc:openclaw-gateway.service']) assert.equal(cohm.findGaps(reality, [{ id, procs: [{ pid: 10 }] }]).gaps.length, 1, id);
+    assert.equal(cohm.findGaps(reality, [{ id: 'gw', procs: [{ pid: 10 }] }, { id: 's:x', procs: [{ pid: 10 }] }]).gaps.length, 0);
   });
 
   await check('MONITOR_REDACT=1 (processus enfant) : libellés masqués, aucun prompt exposé, cohérence ok', () => {

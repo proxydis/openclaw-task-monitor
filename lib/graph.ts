@@ -16,7 +16,7 @@ import {
   type CiStep,
 } from './ci-local';
 import { ciGithub, defaultRepos, extraRepos, ghJobView, ghRunView, isRepo, runActive, type GhRun, type GhTargets } from './ci-github';
-import { cliName, cliPrompt, cliService, compactDur, cwdLabel, launcherLabel, launcherOfCgroup, promptHead, topCliPids } from './cli-procs';
+import { cliName, cliPrompt, cliService, compactDur, cwdLabel, isGroupAnchor, launcherLabel, launcherOfCgroup, promptHead, topCliPids } from './cli-procs';
 import { checkCoherence, type CohReality } from './coherence';
 import type { WorkUnit } from './systemd-jobs';
 import { claudeProjectsDir } from './claude-cli';
@@ -1761,7 +1761,8 @@ export function buildGraph(ctx: GraphCtx): GraphData {
   const services = new Map<string, number[]>();
   const strays: number[] = [];
   for (const p of procs.values()) {
-    if (placed.has(p.pid)) continue;
+    // une ancre d'OpenClaw restée seule n'est qu'une enveloppe : pas de nœud pour elle
+    if (placed.has(p.pid) || isGroupAnchor(p.cmd)) continue;
     const unit = unitOfPid(p.pid);
     if (unit && /openclaw/i.test(unit)) {
       const arr = services.get(unit) ?? [];

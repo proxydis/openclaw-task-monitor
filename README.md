@@ -305,7 +305,8 @@ these nodes); `MONITOR_REDACT=1` hides labels, prompts and facts.
 
 On every graph pass, `lib/coherence.ts` compares what the monitor reads with the **active view**:
 
-- (a) is every live root agent-CLI process in a node?
+- (a) is every live root agent-CLI process in a node? An infrastructure node (gateway, service,
+  “other”) does not count: a session absorbed by the gateway is a gap
 - (b) does every GitHub run read as in progress or queued have its node? (rule rewritten
   independently of the selection; finished runs, failures included, are hidden on purpose and
   never a gap; skipped when GitHub is not read)
@@ -334,6 +335,9 @@ does not alert, so this check is not wired into it. To run it every 5 min, copy
 `systemctl --user enable --now openclaw-monitor-visibilite.timer`. No external message is sent.
 `node scripts/verif-coherence.mts` replays the “CI without batch” scenario (no `run-lot.sh`,
 synthetic GitHub runs, 4 `claude` processes) and the variants where an item is missing.
+`node scripts/verif-runtimes.mts` replays, on a synthetic process tree, the ways OpenClaw starts a
+session (direct child of the gateway, or under `service-child-group-anchor.js`, with or without a
+worker) and checks the Tree, Process and Graph views.
 
 ### Batch cycle (`cycle-lot` relay)
 

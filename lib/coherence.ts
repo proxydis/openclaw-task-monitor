@@ -8,7 +8,8 @@
  * `coherence` de `/api/graph`, `scripts/verif-visibilite.mts` en cron). Trois réalités :
  *
  *  (a) chaque process d'agent CLI racine vivant (`claude`, `codex`, `gemini`) est dans les process
- *      d'un nœud de la vue active ;
+ *      d'un nœud de la vue active, autre qu'un nœud d'infrastructure (gateway, service, « autres ») :
+ *      un agent rangé dans la gateway est affiché « idle », son travail est invisible ;
  *  (b) chaque run GitHub en cours ou en file, lu par `ci-github.ts`, a son nœud
  *      `ci:gh:<dépôt>:<id>` dans la vue active (un run fini, échec compris, n'y est pas attendu) ;
  *  (c) chaque unité systemd utilisateur de travail en cours (transitoire : `systemd-run`) a un
@@ -80,14 +81,27 @@ export function expectedRuns(runs: CohRun[]): CohRun[] {
   });
 }
 
+/** Nœud d'infrastructure du graphe : y ranger un agent CLI revient à le cacher. */
+const isInfraNode = (id: string): boolean => id === 'gw' || id === 'other' || id.startsWith('svc:');
+
 /** Écarts de ce passage, sans hystérésis. `active` : nœuds de la vue active (après filtrage). */
 export function findGaps(reality: CohReality, active: CohNode[]): { gaps: Omit<CohItem, 'passes'>[]; checked: Coherence['checked']; ciChecked: boolean } {
   const ids = new Set(active.map((n) => n.id));
   const shown = new Set<number>();
-  for (const n of active) for (const p of n.procs) shown.add(p.pid);
+  const shownAsWork = new Set<number>();
+  const absorbed = new Map<number, string>();
+  for (const n of active) {
+    for (const p of n.procs) {
+      if (isInfraNode(n.id)) absorbed.set(p.pid, n.id);
+      else shownAsWork.add(p.pid);
+      shown.add(p.pid);
+    }
+  }
   const gaps: Omit<CohItem, 'passes'>[] = [];
   for (const c of reality.cli) {
-    if (!shown.has(c.pid)) gaps.push({ kind: 'proc', id: `proc:${c.pid}`, label: c.label });
+    if (shownAsWork.has(c.pid)) continue;
+    const by = absorbed.get(c.pid);
+    gaps.push({ kind: 'proc', id: `proc:${c.pid}`, label: by ? `${c.label} (→ ${by})` : c.label });
   }
   const ciChecked = reality.gh.state === 'ok' || (reality.gh.state === 'unavailable' && reality.gh.runs.length > 0);
   const runs = ciChecked ? expectedRuns(reality.gh.runs) : [];
