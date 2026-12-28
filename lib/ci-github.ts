@@ -82,7 +82,7 @@ export type CiGithubSnap = {
   runs: GhRun[];
   /**
    * runs lus au dernier passage, avant tri, sans jobs : la vérité de référence du contrôle de
-   * cohérence (`coherence.ts`), qui vérifie que chaque run en cours ou échoué récent a son nœud
+   * cohérence (`coherence.ts`), qui vérifie que chaque run en cours ou en file a son nœud
    */
   fetched: GhRun[];
   /** dépôts lus avec succès au dernier passage (un nœud « CI GitHub · <dépôt> » chacun) */
@@ -190,13 +190,14 @@ export function parseGhJobs(raw: unknown): GhJob[] {
   return out;
 }
 
-// ------------------------------------------------------------------ choix des runs montrés
+// ------------------------------------------------------------------ choix des runs retenus
+// Retenus dans l'instantané ; la vue Graph n'affiche ensuite que ceux en cours ou en file (`ciShown`).
 
 /** Dernier run fini de chaque couple (workflow, évènement, branche) : montré pendant ce temps. */
 export const RECENT_MS = 48 * 3_600_000;
 /** Un échec (dernier run de son couple) reste montré ce temps-là. */
 export const FAILURE_KEEP_MS = 7 * 24 * 3_600_000;
-/** Un échec plus récent que ça reste dans la vue active (épinglé), pas seulement dans « inactifs ». */
+/** Un échec plus récent que ça est épinglé (`runPinned`) : jamais coupé, jobs lus en premier. */
 export const ACTIVE_FAILURE_MS = 24 * 3_600_000;
 /** Runs gardés par dépôt hors runs épinglés (en cours, échec récent), qui ne sont jamais coupés. */
 export const RUNS_PER_REPO = 12;
@@ -204,7 +205,10 @@ export const RUNS_PER_REPO = 12;
 export const runActive = (r: GhRun): boolean => r.status !== 'completed';
 export const runFailed = (r: GhRun): boolean => r.status === 'completed' && ghJobState(r.status, r.conclusion) === 'failure';
 const runAge = (r: GhRun, now: number): number => now - (r.updatedAt ?? r.createdAt ?? 0);
-/** Run à garder dans la vue active : en cours, ou échec de moins de `ACTIVE_FAILURE_MS`. */
+/**
+ * Run jamais coupé par `RUNS_PER_REPO` et dont les jobs sont lus en premier : en cours, ou échec de
+ * moins de `ACTIVE_FAILURE_MS`. Ne décide pas de l'affichage : `filterGraph` masque les runs finis.
+ */
 export const runPinned = (r: GhRun, now: number): boolean => runActive(r) || (runFailed(r) && runAge(r, now) < ACTIVE_FAILURE_MS);
 /** Couple dont un run est le dernier : un échec n'est masqué que par un run plus récent du même couple. */
 export const runCouple = (r: GhRun): string => `${r.repo}\u0000${r.workflow}\u0000${r.event}\u0000${r.branch}`;

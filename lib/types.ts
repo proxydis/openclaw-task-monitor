@@ -354,11 +354,6 @@ export type GraphNode = {
   noteIsError: boolean;
   /** avancement d'un lot (cycle de lot) : cartes faites par le dev sur cartes du lot, d'après Trello */
   progress?: { done: number; total: number } | null;
-  /**
-   * gardé dans la vue active alors qu'il ne tourne pas : échec de CI GitHub de moins de 24 h
-   * (un échec récent est une information à voir, pas un reste à masquer)
-   */
-  pinned?: boolean;
 };
 
 export type GraphData = {

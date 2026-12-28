@@ -232,7 +232,7 @@ await check('pickRuns : une annulation est montrée sans masquer le dernier verd
   assert.ok(runPinned(p[1], NOW));
 });
 
-await check('runPinned : en cours, ou échec de moins de 24 h (vue active)', () => {
+await check('runPinned : en cours, ou échec de moins de 24 h (jamais coupé, jobs lus en premier)', () => {
   assert.ok(runPinned(runs[0], NOW));
   assert.ok(runPinned(runs[1], NOW));
   assert.ok(!runPinned(runs[2], NOW));
@@ -456,7 +456,7 @@ const fixtureGh = async (p: string): Promise<string> => {
 };
 const SCEN_TARGETS: GhTargets = { repos: [], optional: SCEN_REPOS, branches: [], prs: [] };
 
-await check('scénario sans lot : les runs récents sont montrés (dont l\'échec « Tiles publish » épinglé)', async () => {
+await check('scénario sans lot : les runs récents sont retenus (dont l\'échec « Tiles publish » épinglé)', async () => {
   const calls: string[] = [];
   const ci = createCiGithub(async (p) => {
     calls.push(p);

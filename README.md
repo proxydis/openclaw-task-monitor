@@ -215,7 +215,8 @@ units), the Graph view shows them without any network call:
 - **During the CI step of a `run-lot.sh` batch** (after `##### phase FIN terminée`), the FIN
   lane stays running with “CI of the batch PRs · 1/2 verdicts”, and gets one child node per PR
   (“CI back #276”): waiting for the other CI job, for a slot or for memory, running on which
-  runner and slot, verdict, red jobs, conflict, refusal. The `Runner.Worker` subtree of the job
+  runner and slot. The PR node disappears once its verdict is known (or on conflict or
+  refusal). The `Runner.Worker` subtree of the job
   (and the `sleep` holding the slot) is accounted on the PR node; the runner base processes
   stay on the runner node.
 - **Clickable GitHub links** (job, run, PR, PR checks): they open from any machine of the
@@ -229,34 +230,39 @@ interrupted job. `node scripts/verif-ci-local.mts` checks the parsing offline.
 
 ### GitHub CI (jobs running on other machines)
 
+**Only CI in progress or waiting is displayed**, in the active view and with finished / idle units
+alike: a finished run, job, batch PR or bench (success, failure, cancelled…) leaves the graph, and
+so does an idle “GitHub CI · <repo>” node. A finished parent stays while it carries a displayed
+descendant. Runner nodes and batch lanes are not concerned. `node scripts/verif-ci-affichee.mts`
+checks this rule offline.
+
 Jobs that run on other machines, or on local runners without the state hook, are invisible to
 local CI. The Graph view therefore also reads the GitHub Actions runs of the watched repositories, **read-only**, through the
 machine's already authenticated `gh` (`gh api --method GET`; the monitor reads or stores no token):
 
 - **One node per run** (“GitHub CI · back · Back CI/CD · #331”): under the batch CI-step PR,
   else under the batch of its branch, else under the stable **“GitHub CI · <repo>”** node of the
-  gateway; running (“tests-1 @ runner-a · 3/7 jobs finished”), queued, green or red (red jobs),
-  with run / PR / checks links. Attachment never decides whether the node exists.
-- **One node per non-skipped job** (“tests-2 · runner-a”): queued, running, success, failure,
-  cancelled, with the runner executing it, its times and duration. Skipped jobs are listed on
-  the run panel.
+  gateway; running (“tests-1 @ runner-a · 3/7 jobs finished”) or queued, with run / PR / checks
+  links. Attachment never decides whether the node exists.
+- **One node per non-skipped job** (“tests-2 · runner-a”) while it is queued or running, with the
+  runner executing it, its times and duration. Red and skipped jobs are listed on the run panel.
 - **Batch CI-step PR node**: while the chain log has no verdict and no local runner state file
   carries the PR, its subtitle shows the GitHub run state.
 
-**What is shown no longer depends on any batch** (previously, finished runs were kept 12 h
+**What is read no longer depends on any batch** (previously, finished runs were kept 12 h
 only for the branches of a live `run-lot.sh`, 30 min otherwise, so everything vanished as soon as
 a batch was launched another way). Repositories read: local runners (`.runner`),
-`MONITOR_CI_GITHUB_REPOS` and `MONITOR_CI_GITHUB_DEFAULT_REPOS`. For each one:
+`MONITOR_CI_GITHUB_REPOS` and `MONITOR_CI_GITHUB_DEFAULT_REPOS`. For each one, the
+snapshot keeps (finished runs are read but not displayed):
 
 - every run **in progress or queued**;
 - for each **(workflow, event, branch)** pair, the last finished run of the last **48 h**, or
-  **7 days** for a **failure**. A failure is only hidden by a newer run of the same pair, never by
+  **7 days** for a **failure**. A failure is only replaced by a newer run of the same pair, never by
   a success on another branch; `pull_request` and `workflow_dispatch` on one branch are two pairs.
-  A **skipped** run is never shown and hides nothing; a **cancelled** run is shown without hiding
-  the last verdict of its pair;
+  A **skipped** run is never kept and replaces nothing; a **cancelled** run is kept without
+  replacing the last verdict of its pair;
 - at most 12 runs per repository, plus **pinned** runs that are never cut: in progress, and
-  **failures younger than 24 h**. Pinned runs stay in the **active view** (“running only”) with
-  their red jobs; the rest is in the “inactive” view.
+  **failures younger than 24 h**.
 
 Requests: an unbounded `per_page=30` was drowned by scheduled workflows (backups, probes:
 dozens of runs in 2.5 days on a single repository, most of them skipped). The main list is bounded by
@@ -300,9 +306,9 @@ these nodes); `MONITOR_REDACT=1` hides labels, prompts and facts.
 On every graph pass, `lib/coherence.ts` compares what the monitor reads with the **active view**:
 
 - (a) is every live root agent-CLI process in a node?
-- (b) does every GitHub run read as in progress, or failed less than 24 h ago (last verdict of its
-  pair), have its node? (rule rewritten independently of the selection; skipped when GitHub is
-  not read)
+- (b) does every GitHub run read as in progress or queued have its node? (rule rewritten
+  independently of the selection; finished runs, failures included, are hidden on purpose and
+  never a gap; skipped when GitHub is not read)
 - (c) does every running **transient** systemd user unit (`systemd-run`) have a node (its own, or
   one carrying one of its processes)?
 
@@ -365,7 +371,7 @@ and delivery PRs, wake-ups and stop note. A delivered or abandoned batch stays v
   shown paused; the other steps show who has the hand.
 - **Children of the batch node**: the CI of each batch or delivery PR (verdict of the CI judge),
   the release push, the iPad bench of each PR and of the release, the Xcode Cloud build and iPad
-  install, the validation routes.
+  install, the validation routes; each one only while in progress or waiting.
 - **Panel**: iPad bench per PR (required, state, detail) and waivers, iPad awaited since and
   reminders, branch followed by the iPad watcher and advance of its worktree, Xcode Cloud 80 %
   notice and lifted threshold, quota pause with its resume time, stop step and reminders, open
@@ -407,8 +413,8 @@ over SSE every 2 s. The service is capped at `MemoryMax=600M`.
 
 - `GET /api/state` — full JSON snapshot
 - `GET /api/stream` — SSE stream, one frame every 2 s
-- `GET /api/graph` — active Graph view (what is running, plus CI failures younger than 24 h);
-  `?inactive=1` adds idle units. `coherence` field: visibility check above
+- `GET /api/graph` — active Graph view (what is running); `?inactive=1` adds idle units,
+  except finished CI. `coherence` field: visibility check above
 
 Snapshots carry no interface text: any label produced by the tool is emitted as a
 translation key (see `lib/i18n.ts`) and rendered by the browser in the selected language.

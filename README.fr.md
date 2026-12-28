@@ -220,7 +220,8 @@ Quand les runners GitHub Actions d'un lot tournent sur la machine (unités utili
 - **Pendant l'étape CI d'un lot `run-lot.sh`** (après `##### phase FIN terminée`), la voie FIN
   reste en cours, « CI des PR du lot · 1/2 verdicts », avec un nœud par PR (« CI back #276 ») :
   en attente de l'autre job de CI, d'un créneau ou de mémoire, en cours sur quel runner et quel
-  créneau, verdict, jobs rouges, conflit, refus. Le sous-arbre `Runner.Worker` du job (et le
+  créneau. Le nœud de la PR disparaît une fois son verdict connu (ou sur un conflit ou un
+  refus). Le sous-arbre `Runner.Worker` du job (et le
   `sleep` qui tient le créneau) est compté dans le nœud de la PR ; le socle du runner reste dans
   le nœud du runner.
 - **Liens GitHub cliquables** (job, run, PR, vérifications de la PR) : ils s'ouvrent depuis
@@ -235,6 +236,12 @@ serveur.
 
 ### CI GitHub (jobs exécutés sur d'autres machines)
 
+**Seule la CI en cours ou en attente est affichée**, dans la vue active comme avec les unités
+terminées ou inactives : un run, un job, une PR de lot ou un banc fini (succès, échec, annulé…)
+quitte le graphe, de même qu'un nœud « CI GitHub · <dépôt> » au repos. Un parent fini reste tant
+qu'il porte un descendant affiché. Les nœuds de runner et les voies de lot ne sont pas concernés.
+`node scripts/verif-ci-affichee.mts` vérifie cette règle hors serveur.
+
 Les jobs qui tournent sur d'autres machines, ou sur des runners locaux sans hook d'état, sont
 invisibles pour la CI locale. La vue
 Graph lit donc aussi les runs GitHub Actions des dépôts suivis, **en lecture seule** par le `gh`
@@ -242,29 +249,28 @@ déjà authentifié de la machine (`gh api --method GET`, aucun jeton lu ni stoc
 
 - **Un nœud par run** (« CI GitHub · back · Back CI/CD · #331 ») : sous la PR de l'étape CI du
   lot, sinon sous le lot de sa branche, sinon sous le nœud stable **« CI GitHub · <dépôt> »** de la
-  gateway ; en cours (« tests-1 @ runner-a · 3/7 jobs finis »), en file, vert ou rouge (jobs
-  rouges), avec liens run / PR / vérifications. Le rattachement ne conditionne jamais l'existence
+  gateway ; en cours (« tests-1 @ runner-a · 3/7 jobs finis ») ou en file, avec liens run / PR / vérifications. Le rattachement ne conditionne jamais l'existence
   du nœud.
-- **Un nœud par job non sauté** (« tests-2 · runner-a ») : en file, en cours, succès, échec,
-  annulé, avec le runner qui l'exécute, ses heures et sa durée. Les jobs sautés sont listés dans
-  le panneau du run.
+- **Un nœud par job non sauté** (« tests-2 · runner-a ») tant qu'il est en file ou en cours, avec le
+  runner qui l'exécute, ses heures et sa durée. Les jobs rouges et sautés sont listés dans le
+  panneau du run.
 - **Nœud de PR de l'étape CI** : tant que le journal n'a pas de verdict et qu'aucune fiche de
   runner local ne porte la PR, son sous-titre reprend l'état du run GitHub.
 
-**Ce qui est montré ne dépend d'aucun lot** (auparavant, les runs finis n'étaient
+**Ce qui est lu ne dépend d'aucun lot** (auparavant, les runs finis n'étaient
 gardés 12 h que pour les branches d'un `run-lot.sh` vivant, 30 min sinon, et tout disparaissait dès
 qu'un lot était lancé autrement). Dépôts lus : ceux des runners locaux (`.runner`),
-`MONITOR_CI_GITHUB_REPOS` et `MONITOR_CI_GITHUB_DEFAULT_REPOS`. Pour chacun :
+`MONITOR_CI_GITHUB_REPOS` et `MONITOR_CI_GITHUB_DEFAULT_REPOS`. Pour chacun,
+l'instantané garde (les runs finis sont lus mais pas affichés) :
 
 - tout run **en cours ou en file** ;
 - pour chaque couple **(workflow, évènement, branche)**, le dernier run fini des **48 h**, ou des
-  **7 jours** si c'est un **échec**. Un échec n'est masqué que par un run plus récent du même
+  **7 jours** si c'est un **échec**. Un échec n'est remplacé que par un run plus récent du même
   couple, jamais par le succès d'une autre branche ; `pull_request` et `workflow_dispatch` d'une
-  même branche sont deux couples. Un run **sauté** n'est jamais montré et ne masque rien ; un run
-  **annulé** est montré sans masquer le dernier verdict de son couple ;
+  même branche sont deux couples. Un run **sauté** n'est jamais gardé et ne remplace rien ; un run
+  **annulé** est gardé sans remplacer le dernier verdict de son couple ;
 - au plus 12 runs par dépôt, plus les runs **épinglés** qui ne sont jamais coupés : en cours, et
-  **échecs de moins de 24 h**. Les épinglés restent dans la **vue active** (« en cours seulement »)
-  avec leurs jobs rouges ; le reste est dans la vue « inactifs ».
+  **échecs de moins de 24 h**.
 
 Requêtes : `per_page=30` sans borne était noyé par les workflows planifiés (sauvegardes,
 sondes : des dizaines de runs en 2,5 jours sur un seul dépôt, dont une majorité sautés). La liste principale est
@@ -310,9 +316,9 @@ pour ces nœuds) ; `MONITOR_REDACT=1` masque libellés, prompts et faits.
 active** :
 
 - (a) chaque process d'agent CLI racine vivant est-il dans un nœud ?
-- (b) chaque run GitHub lu en cours, ou en échec de moins de 24 h (dernier verdict de son couple),
-  a-t-il son nœud ? (règle réécrite indépendamment de la sélection, non vérifiée si GitHub n'est
-  pas lu)
+- (b) chaque run GitHub lu en cours ou en file a-t-il son nœud ? (règle réécrite indépendamment de
+  la sélection ; un run fini, échec compris, est masqué exprès et n'est jamais un écart ; non
+  vérifiée si GitHub n'est pas lu)
 - (c) chaque unité systemd utilisateur **transitoire** en cours (`systemd-run`) a-t-elle un nœud
   (le sien, ou un nœud qui porte un de ses process) ?
 
@@ -376,7 +382,8 @@ de livraison, réveils, note d'arrêt. Un lot livré ou abandonné reste visible
   les autres étapes disent qui a la main.
 - **Enfants du nœud du lot** : la CI de chaque PR du lot ou de livraison (verdict du juge de CI),
   le push de la release, le banc iPad de chaque PR et de la release, la compilation Xcode Cloud et
-  l'installation sur l'iPad, les parcours de validation.
+  l'installation sur l'iPad, les parcours de validation ; chacun seulement tant qu'il est en cours
+  ou en attente.
 - **Panneau** : banc iPad par PR (exigé, état, détail) et dérogations, iPad attendu depuis et
   rappels, branche suivie par le veilleur iPad et avance de son worktree, avis Xcode Cloud à 80 %
   et seuil levé, pause-quota avec son heure de reprise, étape de reprise et rappels d'un arrêt,
@@ -419,8 +426,8 @@ budget de 8 Mo par cycle au démarrage (voir `lib/token-usage.ts`). L'instantan�
 
 - `GET /api/state` — instantané JSON complet
 - `GET /api/stream` — flux SSE, une trame toutes les 2 s
-- `GET /api/graph` — vue Graph active (ce qui tourne, et les échecs de CI de moins de 24 h) ;
-  `?inactive=1` ajoute les unités au repos. Champ `coherence` : contrôle de visibilité ci-dessus
+- `GET /api/graph` — vue Graph active (ce qui tourne) ; `?inactive=1` ajoute les unités au
+  repos, sauf la CI finie. Champ `coherence` : contrôle de visibilité ci-dessus
 
 Les instantanés ne transportent aucun texte d'interface : chaque libellé produit par l'outil
 est émis sous forme de clé de traduction (voir `lib/i18n.ts`) et rendu par le navigateur dans

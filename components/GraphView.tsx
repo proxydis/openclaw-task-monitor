@@ -141,8 +141,6 @@ function visibleNodes(
   const byId = new Map(g.nodes.map((n) => [n.id, n]));
   const keep = new Set<string>();
   const wanted = (n: GraphNode): boolean => {
-    // épinglé (échec de CI de moins de 24 h) : visible même en « en cours seulement »
-    if (n.pinned) return true;
     if (f.runningOnly) return n.state === 'running';
     if (n.state === 'running') return true;
     if (n.state === 'idle' || n.state === 'scheduled' || n.state === 'paused' || n.state === 'unknown') return f.showIdle;
@@ -174,7 +172,7 @@ function collapse(
 ): VNode[] {
   const byParent = new Map<string, GraphNode[]>();
   for (const n of nodes) {
-    if (n.parent === null || n.state === 'running' || n.pinned) continue;
+    if (n.parent === null || n.state === 'running') continue;
     const arr = byParent.get(n.parent) ?? [];
     arr.push(n);
     byParent.set(n.parent, arr);
