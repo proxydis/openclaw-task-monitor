@@ -2,6 +2,7 @@ import { getChatGptUsage } from './chatgpt-usage';
 import fs from 'node:fs';
 import os from 'node:os';
 import { getPlanUsage } from './anthropic-usage';
+import { cliSessionIdOfCmd, gatewayRuntimes, isGroupAnchor, topCliPids } from './cli-procs';
 import { getModelUsage, scanModelUsage } from './model-usage';
 import { childIndex, descendants, getHostCpuPct, readCpuTempC, readMemInfo, scanProcs, unitOfPid, type RawProc } from './procs';
 import { collectSystemdJobs, infraMainPids, jobCommand, type SystemdJob, collectWorkUnits } from './systemd-jobs';
@@ -184,12 +185,6 @@ function cwdOf(pid: number): string | null {
   } catch {
     return null;
   }
-}
-
-/** Identifiant de session du CLI Claude porté par la ligne de commande (reprise ou session neuve). */
-export function cliSessionIdOfCmd(cmd: string): string | null {
-  const m = cmd.match(/--(?:resume|session-id)[\s=]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-  return m ? m[1] : null;
 }
 
 /** Agent propriétaire d'un répertoire de travail (règle du workspace le plus long, cf. `workspaces`). */
@@ -450,10 +445,10 @@ const RECENT_JOB_MS = 2 * 3600 * 1000;
  */
 const TOOL_SHELL = /shell-snapshots\/snapshot-bash-/;
 
-/** Vrais points de départ sous un process : lui-même, ou ses descendants s'il n'est qu'une enveloppe. */
+/** Vrais points de départ sous un process : lui-même, ou ses descendants s'il n'est qu'une enveloppe (shell d'outil, ancre d'OpenClaw). */
 function unwrapToolShell(pid: number, procs: Map<number, RawProc>, kids: Map<number, number[]>): number[] {
   const p = procs.get(pid);
-  if (!p || !TOOL_SHELL.test(p.cmd)) return [pid];
+  if (!p || !(TOOL_SHELL.test(p.cmd) || isGroupAnchor(p.cmd))) return [pid];
   return (kids.get(pid) ?? []).flatMap((c) => unwrapToolShell(c, procs, kids));
 }
 
@@ -487,11 +482,14 @@ function findDetachedJobs(
     // seule l'appartenance à une unité déjà rendue comme job doit exclure
     const unit = unitOfPid(p.pid);
     if (unit && unitJobs.has(unit)) continue;
-    const agentId = agentByCwd(cwdOf(p.pid), agentsCfg) ?? agentForText(p.cmd, agentsCfg);
-    if (!agentId) continue;
+    const agentOf = (q: RawProc) => agentByCwd(cwdOf(q.pid), agentsCfg) ?? agentForText(q.cmd, agentsCfg);
+    const ownAgent = agentOf(p);
     for (const rootPid of unwrapToolShell(p.pid, procs, kids)) {
       const root = procs.get(rootPid);
       if (!root || claimed.has(rootPid)) continue;
+      // l'ancre ne tourne pas dans le workspace : c'est la commande qu'elle porte qui désigne l'agent
+      const agentId = ownAgent ?? (rootPid !== p.pid ? agentOf(root) : null);
+      if (!agentId) continue;
       const tree = descendants(rootPid, kids).filter((pid) => !claimed.has(pid));
       for (const pid of tree) claimed.add(pid);
       out.push({ agentId, pid: rootPid, cmd: root.cmd, startedAt: root.startedAt, pids: tree });
@@ -596,9 +594,9 @@ export function collect(opts: { window?: number } = {}): Snapshot {
 }
 
 /** Instantané du tableau de bord et graphe de la vue Graph, issus d'un seul balayage de `/proc`. */
-export function collectAll(opts: { window?: number } = {}): { snapshot: Snapshot; graph: GraphData } {
+export function collectAll(opts: { window?: number; procs?: Map<number, RawProc> } = {}): { snapshot: Snapshot; graph: GraphData } {
   const t0 = Date.now();
-  const procs = scanProcs();
+  const procs = opts.procs ?? scanProcs(); // arbre fictif injecté par `scripts/verif-runtimes.mts`
   const kids = childIndex(procs);
   const db = readDb(opts.window ?? 72 * 3600 * 1000);
   // workspaces normalisés une fois : toutes les pistes d'attribution partagent la même base
@@ -637,11 +635,9 @@ export function collectAll(opts: { window?: number } = {}): { snapshot: Snapshot
   scanModelUsage(agentsCfg, OC_HOME);
   const runtimeProcs: RuntimeProc[] = [];
   const runtimeCmds = new Map<number, string>(); // pid -> ligne de commande (effort, modèle : vue Graph)
-  for (const p of procs.values()) {
-    const isRuntime =
-      /openclaw-cli-system-prompt/.test(p.cmd) ||
-      (gatewayPid !== null && p.ppid === gatewayPid && /\/(claude|codex|gemini)\b/.test(p.cmd));
-    if (!isRuntime) continue;
+  const anchorOf = gatewayRuntimes(procs, gatewayPid); // pid du CLI -> son ancre éventuelle
+  for (const pid of anchorOf.keys()) {
+    const p = procs.get(pid)!;
     // ligne de commande d'abord ; le prompt-file ne subsiste que sur les installations antérieures
     const byCmd = resolveFromCmdline(p.cmd, cwdOf(p.pid), cliIndex, agentsCfg);
     const byPrompt = byCmd.sessionKey ? null : resolveFromPrompt(p.cmd);
@@ -682,7 +678,9 @@ export function collectAll(opts: { window?: number } = {}): { snapshot: Snapshot
     (a, b) => (procs.get(b.pid)?.startedAt ?? 0) - (procs.get(a.pid)?.startedAt ?? 0),
   );
   for (const rp of byRecency) {
-    const tree = descendants(rp.pid, kids, new Set([...runtimeRoots].filter((x) => x !== rp.pid)));
+    // depuis l'ancre quand il y en a une : elle compte avec la session, une seule fois, comme les
+    // process détachés qu'elle a adoptés
+    const tree = descendants(anchorOf.get(rp.pid) ?? rp.pid, kids, new Set([...runtimeRoots].filter((x) => x !== rp.pid)));
     for (const pid of tree) claimed.add(pid);
     let key = rp.sessionKey;
     if (!key && rp.agentId) {
@@ -724,7 +722,9 @@ export function collectAll(opts: { window?: number } = {}): { snapshot: Snapshot
   let gatewayUptime: number | null = null;
   let gatewayOwn: number[] = [];
   if (gatewayPid !== null) {
-    const tree = descendants(gatewayPid, kids, new Set([...runtimeRoots, ...(browserRoot ? [browserRoot] : [])]));
+    // un CLI d'agent qui n'est pas une session (`claude --print` lancé par l'outil exec) n'est pas de
+    // la gateway : laissé libre, il a son propre nœud dans le graphe
+    const tree = descendants(gatewayPid, kids, new Set([...runtimeRoots, ...topCliPids(procs), ...(browserRoot ? [browserRoot] : [])]));
     const own = tree.filter((pid) => !claimed.has(pid));
     for (const pid of own) claimed.add(pid);
     gatewayOwn = own;

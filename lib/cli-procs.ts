@@ -55,6 +55,70 @@ export function topCliPids(procs: Map<number, ProcLike>): number[] {
   return out.sort((a, b) => a - b);
 }
 
+/** Identifiant de session du CLI Claude porté par la ligne de commande (reprise ou session neuve). */
+export function cliSessionIdOfCmd(cmd: string): string | null {
+  const m = cmd.match(/--(?:resume|session-id)[\s=]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+  return m ? m[1] : null;
+}
+
+/**
+ * Ancre de groupe d'OpenClaw (>= 2026.12) : `node …/service-child-group-anchor.js`, simple enveloppe
+ * intercalée entre la gateway et chaque commande qu'elle lance (session d'agent, mais aussi shell de
+ * l'outil exec). Ce n'est jamais un travail en soi.
+ */
+export function isGroupAnchor(cmd: string): boolean {
+  const argv = cmd.split(' ');
+  if (!RUNNERS.has(base(argv[0]))) return false;
+  return base(argv.slice(1).find((a) => a && !a.startsWith('-'))) === 'service-child-group-anchor.js';
+}
+
+const SHELLS = /^-?(ba|da|z|k|fi)?sh$/;
+
+/** Process interne d'OpenClaw qui peut s'intercaler sous la gateway (worker de lancement, ancre). */
+const isOpenclawRelay = (cmd: string): boolean =>
+  RUNNERS.has(base(cmd.split(' ')[0])) && !cliName(cmd) && /\/openclaw\/dist\//.test(cmd);
+
+/**
+ * Process d'exécution des sessions d'agents → leur ancre (`null` sans ancre). Trois lancements :
+ *
+ *  - ancien : drapeau `openclaw-cli-system-prompt`, ou CLI enfant direct de la gateway ;
+ *  - OpenClaw >= 2026.12 : gateway → [workers d'OpenClaw] → ancre → CLI.
+ *
+ * Un shell dans la chaîne la rompt : `ancre → bash → claude --print` est une commande lancée par un
+ * agent, pas sa session. L'ancre peut aussi adopter un `claude --print` détaché dont le shell est
+ * mort : seul son premier enfant compte, et un `claude` doit porter un identifiant de session.
+ */
+export function gatewayRuntimes(procs: Map<number, ProcLike & { startedAt: number }>, gatewayPid: number | null): Map<number, number | null> {
+  const underGateway = (pid: number): boolean => {
+    const seen = new Set<number>();
+    for (let q = procs.get(pid); q && !seen.has(q.pid); q = procs.get(q.ppid)) {
+      if (q.pid === gatewayPid) return true;
+      if (!isOpenclawRelay(q.cmd)) return false;
+      seen.add(q.pid);
+    }
+    return false;
+  };
+  const out = new Map<number, number | null>();
+  /** ancre → son plus ancien enfant : la commande qu'elle a lancée */
+  const first = new Map<number, ProcLike & { startedAt: number }>();
+  for (const p of procs.values()) {
+    const parent = procs.get(p.ppid);
+    if (parent && isGroupAnchor(parent.cmd)) {
+      const f = first.get(parent.pid);
+      if (!f || p.startedAt < f.startedAt || (p.startedAt === f.startedAt && p.pid < f.pid)) first.set(parent.pid, p);
+    }
+    const direct =
+      gatewayPid !== null && p.ppid === gatewayPid && /\/(claude|codex|gemini)\b/.test(p.cmd) && !SHELLS.test(base(p.cmd.split(' ')[0]));
+    if (direct || /openclaw-cli-system-prompt/.test(p.cmd)) out.set(p.pid, null);
+  }
+  for (const [anchor, p] of first) {
+    const name = cliName(p.cmd);
+    const isSession = name !== null && (name !== 'claude' || cliSessionIdOfCmd(p.cmd) !== null);
+    if (out.has(p.pid) || (isSession && underGateway(anchor))) out.set(p.pid, anchor);
+  }
+  return out;
+}
+
 /** Drapeaux du CLI qui prennent une valeur : la valeur n'est pas le prompt. */
 const VALUE_FLAGS = new Set([
   '--permission-mode',

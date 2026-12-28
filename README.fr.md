@@ -315,7 +315,8 @@ pour ces nœuds) ; `MONITOR_REDACT=1` masque libellés, prompts et faits.
 À chaque passage du graphe, `lib/coherence.ts` compare la réalité lue par le monitor à la **vue
 active** :
 
-- (a) chaque process d'agent CLI racine vivant est-il dans un nœud ?
+- (a) chaque process d'agent CLI racine vivant est-il dans un nœud ? Un nœud d'infrastructure
+  (gateway, service, « autres ») ne compte pas : une session absorbée par la gateway est un écart
 - (b) chaque run GitHub lu en cours ou en file a-t-il son nœud ? (règle réécrite indépendamment de
   la sélection ; un run fini, échec compris, est masqué exprès et n'est jamais un écart ; non
   vérifiée si GitHub n'est pas lu)
@@ -345,6 +346,9 @@ copier `openclaw-monitor-visibilite.{service,timer}.example` dans `~/.config/sys
 `systemctl --user enable --now openclaw-monitor-visibilite.timer`. Aucun envoi de message externe.
 `node scripts/verif-coherence.mts` rejoue le scénario « CI sans lot » (aucun `run-lot.sh`,
 runs GitHub fictifs, 4 process `claude`) et les variantes où un élément manque.
+`node scripts/verif-runtimes.mts` rejoue sur un arbre de process fictif les façons dont OpenClaw
+lance une session (enfant direct de la gateway, ou sous `service-child-group-anchor.js`, avec ou
+sans worker) et vérifie les vues Arbre, Process et Graph.
 
 ### Cycle de lot (relais de `cycle-lot`)
 
