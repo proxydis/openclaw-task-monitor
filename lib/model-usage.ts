@@ -56,7 +56,7 @@ const EMPTY = Buffer.alloc(0);
 // ------------------------------------------------------------------ tarifs
 
 /**
- * Tarif public de l'API en USD par million de jetons (relevé le 2026-10-10). Il ne sert
+ * Tarif public de l'API en USD par million de jetons (relevé le 2026-12-30). Il ne sert
  * qu'à **pondérer** le camembert : le forfait ne facture rien au jeton, mais ses limites
  * pèsent un appel Opus plus lourd qu'un appel Haiku, et un jeton relu en cache bien moins
  * qu'un jeton d'entrée. En jetons bruts, le cache-read écrase tout le reste (4,7 Md sur
@@ -68,13 +68,17 @@ const EMPTY = Buffer.alloc(0);
 type Price = { in: number; out: number; cacheRead: number };
 
 const PRICES: Record<string, Price> = {
+  'claude-fable-5-2': { in: 8, out: 40, cacheRead: 0.2 },
   'claude-fable-5-1': { in: 10, out: 50, cacheRead: 0.25 },
   'claude-fable-5': { in: 10, out: 50, cacheRead: 1 },
+  'claude-opus-5-6': { in: 4, out: 20, cacheRead: 0.2 },
   'claude-opus-5-5': { in: 4, out: 20, cacheRead: 0.2 },
   'claude-opus-5': { in: 5, out: 25, cacheRead: 0.5 },
   'claude-opus-4-8': { in: 5, out: 25, cacheRead: 0.5 },
   'claude-opus-4-7': { in: 5, out: 25, cacheRead: 0.5 },
   'claude-opus-4-6': { in: 5, out: 25, cacheRead: 0.5 },
+  'claude-sonnet-5-6': { in: 2, out: 10, cacheRead: 0.1 },
+  'claude-sonnet-5-5': { in: 2, out: 10, cacheRead: 0.1 },
   'claude-sonnet-5': { in: 2, out: 10, cacheRead: 0.2 },
   'claude-sonnet-4-6': { in: 3, out: 15, cacheRead: 0.3 },
   'claude-haiku-4-5': { in: 1, out: 5, cacheRead: 0.1 },
@@ -82,7 +86,7 @@ const PRICES: Record<string, Price> = {
 
 /**
  * Tarif d'un modèle : exact, sinon celui du plus long identifiant connu dont il est une
- * déclinaison (`claude-sonnet-5-5` → `claude-sonnet-5`), signalé par `ref`. `null` si
+ * déclinaison (`claude-opus-5-9` → `claude-opus-5`), signalé par `ref`. `null` si
  * aucun ne correspond : le modèle reste dans la vue « jetons » mais sort du coût.
  */
 function priceOf(model: string): { price: Price; ref?: string } | null {

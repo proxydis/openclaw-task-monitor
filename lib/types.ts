@@ -216,7 +216,7 @@ export type ModelShare = {
   cacheRead: number;
   /** équivalent au tarif public de l'API, en USD ; `null` si le modèle n'a pas de tarif connu */
   cost: number | null;
-  /** tarif emprunté à un modèle voisin (`claude-sonnet-5` pour `claude-sonnet-5-5`) */
+  /** tarif emprunté à un modèle voisin (`claude-opus-5` pour `claude-opus-5-9`) */
   priceRef?: string;
 };
 
